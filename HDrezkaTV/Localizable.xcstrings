@@ -2225,6 +2225,126 @@
         }
       }
     },
+    "Ограничить запрос буфера HLS до 25 с": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit requested HLS buffer to 25 seconds"
+          }
+        }
+      }
+    },
+    "Восстанавливать зависшее видео": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recover stalled playback"
+          }
+        }
+      }
+    },
+    "Готовить резервный поток HLS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prepare a backup HLS stream"
+          }
+        }
+      }
+    },
+    "Экспериментальные функции плеера": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Experimental playback options"
+          }
+        }
+      }
+    },
+    "При нехватке данных резервный поток загружает дополнительные фрагменты видео. Для него нужны HLS и автовосстановление.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "When the buffer runs low, the backup stream downloads additional video segments. Requires HLS and playback recovery."
+          }
+        }
+      }
+    },
+    "Диагностика плеера": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Playback diagnostics"
+          }
+        }
+      }
+    },
+    "Локальный журнал до 512 КиБ": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local log (up to 512 KiB)"
+          }
+        }
+      }
+    },
+    "Очистить журнал": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear log"
+          }
+        }
+      }
+    },
+    "Журнал очищен": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Log cleared"
+          }
+        }
+      }
+    },
+    "Не удалось очистить журнал": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not clear the log"
+          }
+        }
+      }
+    },
+    "Не удалось восстановить видео": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not resume playback"
+          }
+        }
+      }
+    },
+    "Попробуйте выбрать другое качество в меню плеера.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try a different quality in the player menu."
+          }
+        }
+      }
+    },
     "Качество по умолчанию": {
       "localizations": {
         "en": {

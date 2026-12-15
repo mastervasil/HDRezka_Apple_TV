@@ -8,6 +8,11 @@ struct SettingsView: View {
     @State private var foundMirrors: [URL] = []
     @State private var isSearchingMirrors = false
     @AppStorage(StreamFormat.preferenceKey) private var streamFormat = StreamFormat.defaultFormat
+    @AppStorage(FrozenVideoRecovery.key) private var recoversFrozenVideo = true
+    @AppStorage("proactiveHLS") private var proactiveHLS = true
+    @AppStorage("fixedPlayerBuffer") private var fixedBuffer = false
+    @AppStorage(PlaybackDiagnostics.key) private var diagnosticLogging = false
+    @State private var cleared: Bool?
     @State private var quality = QualityPreference.current
     @State private var confirmLogout = false
     @State private var showAbout = false
@@ -60,11 +65,33 @@ struct SettingsView: View {
                 Picker("Формат потока", selection: $streamFormat) {
                     ForEach(StreamFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
+                Toggle("Ограничить запрос буфера HLS до 25 с", isOn: $fixedBuffer)
+                    .disabled(streamFormat != .hls)
                 Picker("Качество по умолчанию", selection: $quality) {
                     // «Лучшее» is kept as is in settings, so only its label is translated.
                     ForEach(QualityPreference.options, id: \.self) { Text($0 == "Лучшее" ? String(localized: "Лучшее") : $0).tag($0) }
                 }
                 .onChange(of: quality) { _, value in QualityPreference.current = value }
+            }
+
+            Section {
+                Toggle("Восстанавливать зависшее видео", isOn: $recoversFrozenVideo)
+                Toggle("Готовить резервный поток HLS", isOn: $proactiveHLS)
+                    .disabled(!recoversFrozenVideo || streamFormat != .hls)
+            } header: {
+                Text("Экспериментальные функции плеера")
+            } footer: {
+                Text("При нехватке данных резервный поток загружает дополнительные фрагменты видео. Для него нужны HLS и автовосстановление.")
+            }
+
+            Section("Диагностика плеера") {
+                Toggle("Локальный журнал до 512 КиБ", isOn: $diagnosticLogging)
+                Button("Очистить журнал") {
+                    PlaybackDiagnostics.shared.clear { cleared = $0 }
+                }
+                if let cleared {
+                    Text(cleared ? String(localized: "Журнал очищен") : String(localized: "Не удалось очистить журнал"))
+                }
             }
 
             ParentalSection(sheet: $parentalSheet)
