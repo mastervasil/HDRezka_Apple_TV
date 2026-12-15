@@ -20,6 +20,7 @@ final class DetailsModel {
     private(set) var seasonsByTranslator: [String: [Season]] = [:]
     private(set) var isLoadingEpisodes = false
     private(set) var episodesError: Error?
+    private var episodeLoadGeneration = 0
     /// The account's bookmark folders; nil hides the bookmark button (logged out).
     private(set) var bookmarkFolders: [BookmarkFolder]?
     private(set) var bookmarkedIn: Set<String> = []
@@ -102,6 +103,9 @@ final class DetailsModel {
     func select(_ translator: Translator) async {
         guard let details, translator != self.translator else { return }
         self.translator = translator
+        episodeLoadGeneration += 1
+        isLoadingEpisodes = false
+        episodesError = nil
         guard details.isSeries else { return }
         if let seasons = seasonsByTranslator[translator.id] {
             episodesError = nil
@@ -112,18 +116,24 @@ final class DetailsModel {
     }
 
     private func loadSeasons(_ details: MediaDetails, _ translator: Translator) async {
+        episodeLoadGeneration += 1
+        let generation = episodeLoadGeneration
         isLoadingEpisodes = true
         episodesError = nil
+        defer {
+            if generation == episodeLoadGeneration { isLoadingEpisodes = false }
+        }
         do {
             let seasons = try await RezkaClient.shared.seasons(postId: details.postId, translatorId: translator.id, favs: details.favs)
+            try Task.checkCancellation()
+            guard generation == episodeLoadGeneration, translator == self.translator else { return }
             seasonsByTranslator[translator.id] = seasons
-            guard translator == self.translator else { return }
             apply(seasons, postId: details.postId)
         } catch where !error.isCancellation {
+            guard generation == episodeLoadGeneration else { return }
             episodesError = error
             AuthSession.shared.handle(error)
         } catch {}
-        isLoadingEpisodes = false
     }
 
     private func apply(_ seasons: [Season], postId: String) {
