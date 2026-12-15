@@ -7,6 +7,7 @@ struct SettingsView: View {
     @State private var mirrorStatus: String?
     @State private var foundMirrors: [URL] = []
     @State private var isSearchingMirrors = false
+    @AppStorage(StreamFormat.preferenceKey) private var streamFormat = StreamFormat.defaultFormat
     @State private var quality = QualityPreference.current
     @State private var confirmLogout = false
     @State private var showAbout = false
@@ -56,6 +57,9 @@ struct SettingsView: View {
             }
 
             Section("Воспроизведение") {
+                Picker("Формат потока", selection: $streamFormat) {
+                    ForEach(StreamFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
                 Picker("Качество по умолчанию", selection: $quality) {
                     // «Лучшее» is kept as is in settings, so only its label is translated.
                     ForEach(QualityPreference.options, id: \.self) { Text($0 == "Лучшее" ? String(localized: "Лучшее") : $0).tag($0) }

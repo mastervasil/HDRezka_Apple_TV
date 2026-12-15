@@ -299,10 +299,24 @@ struct SiteRating: Hashable {
     let canVote: Bool
 }
 
+enum StreamFormat: String, CaseIterable {
+    case mp4 = "MP4"
+    case hls = "HLS"
+
+    static let preferenceKey = "preferredStreamFormat"
+    static let defaultFormat: Self = .hls
+
+    static var current: Self {
+        UserDefaults.standard.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? defaultFormat
+    }
+}
+
 struct StreamQuality: Identifiable, Hashable {
     let label: String
     let url: URL
     let fallbackURL: URL?
+    var remainingURLs: [URL] = []
+    var sources: [URL] { [url] + [fallbackURL].compactMap { $0 } + remainingURLs }
     /// Premium-only quality: without HDrezka Premium the site serves a ~1 minute teaser instead.
     var isPremium = false
 

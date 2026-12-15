@@ -63,17 +63,22 @@ enum StreamDecoder {
     }
 
     /// Parses `[720p]https://a/720.mp4:hls:manifest.m3u8 or https://b/720.mp4,[1080p]...`.
-    static func qualities(from decoded: String) -> [StreamQuality] {
+    static func qualities(from decoded: String, format: StreamFormat) -> [StreamQuality] {
         labeledEntries(in: decoded).compactMap { label, rawLabel, value in
             let urls = value
                 .components(separatedBy: " or ")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty && $0 != "null" }
-                .compactMap(progressiveURL)
+                .compactMap { streamURL($0, format: format) }
+            // Keep the direct file as a last resort if the server cannot serve HLS.
+            let alternate = format == .hls ? value.components(separatedBy: " or ").compactMap {
+                streamURL($0.trimmingCharacters(in: .whitespaces), format: .mp4)
+            } : []
             var unique: [URL] = []
-            for url in urls where !unique.contains(url) { unique.append(url) }
+            for url in urls + alternate where !unique.contains(url) { unique.append(url) }
             guard let first = unique.first else { return nil }
             return StreamQuality(label: label, url: first, fallbackURL: unique.dropFirst().first,
+                                 remainingURLs: Array(unique.dropFirst(2).prefix(2)),
                                  isPremium: rawLabel.contains("prem") || rawLabel.contains("<img"))
         }
     }
@@ -87,14 +92,23 @@ enum StreamDecoder {
         }
     }
 
-    /// Prefers the plain `.mp4` file over the `:hls:manifest.m3u8` wrapper: it seeks reliably in AVPlayer.
-    private static func progressiveURL(_ string: String) -> URL? {
-        guard var components = URLComponents(string: string) else { return nil }
-        // Only remove the wrapper from the path. The CDN may sign the encoded query.
-        let wrapper = ":hls:manifest.m3u8"
+    private static func streamURL(_ string: String, format: StreamFormat) -> URL? {
+        guard var components = URLComponents(string: string),
+              components.scheme?.lowercased() == "https", components.user == nil, components.password == nil,
+              components.host != nil else { return nil }
+
+        // Rewrite the path only so CDN query parameters stay intact.
         let path = components.percentEncodedPath
-        if path.lowercased().hasSuffix(".mp4" + wrapper) {
-            components.percentEncodedPath = String(path.dropLast(wrapper.count))
+        let wrapper = ":hls:manifest.m3u8"
+        switch format {
+        case .mp4:
+            if path.lowercased().hasSuffix(".mp4" + wrapper) {
+                components.percentEncodedPath = String(path.dropLast(wrapper.count))
+            }
+        case .hls:
+            if path.lowercased().hasSuffix(".m3u8") { return components.url }
+            guard path.lowercased().hasSuffix(".mp4") else { return nil }
+            components.percentEncodedPath = path + wrapper
         }
         return components.url
     }

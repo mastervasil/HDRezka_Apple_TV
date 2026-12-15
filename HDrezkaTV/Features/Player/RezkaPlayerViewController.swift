@@ -58,7 +58,8 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     private var remoteSaveTask: Task<Void, Never>?
 
     private var pendingSeek: Double?
-    private var usingFallback = false
+    private var sourceIndex = 0
+    private var underMemoryPressure = false
     private var lastLocalSave = Date.distantPast
     private var lastRemoteSave = Date()
     private var isTornDown = false
@@ -78,7 +79,10 @@ final class RezkaPlayerViewController: AVPlayerViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        videoGravity = .resizeAspect
+        appliesPreferredDisplayCriteriaAutomatically = true
         player = AVPlayer()
+        player?.automaticallyWaitsToMinimizeStalling = true
         // The "Скорость" menu replaces the system speed control so all options sit side by side.
         speeds = []
         setUpOverlay()
@@ -114,7 +118,8 @@ final class RezkaPlayerViewController: AVPlayerViewController {
                     translator: request.translator,
                     seasonId: request.seasonId,
                     episodeId: request.episodeId,
-                    favs: request.favs
+                    favs: request.favs,
+                    format: StreamFormat.current
                 )
                 try Task.checkCancellation()
                 guard let quality = QualityPreference.pick(from: stream.qualities, allowPremium: AuthSession.shared.isPremium) else {
@@ -133,17 +138,26 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         }
     }
 
-    private func play(_ quality: StreamQuality, at position: Double, fallback: Bool = false) {
+    private func play(_ quality: StreamQuality, at position: Double, source: Int = 0) {
         self.quality = quality
-        usingFallback = fallback
+        sourceIndex = source
         pendingSeek = position > 1 ? position : nil
 
-        let item = AVPlayerItem(url: fallback ? (quality.fallbackURL ?? quality.url) : quality.url)
+        let item = AVPlayerItem(url: quality.sources[source])
+        if !underMemoryPressure, quality.sources[source].pathExtension.lowercased() == "m3u8" {
+            item.preferredForwardBufferDuration = 75
+        }
         item.externalMetadata = metadata()
         observe(item)
         player?.replaceCurrentItem(with: item)
         player?.play()
         loadArtwork(for: item)
+    }
+
+    override func didReceiveMemoryWarning() {
+        super.didReceiveMemoryWarning()
+        underMemoryPressure = true
+        player?.currentItem?.preferredForwardBufferDuration = 0
     }
 
     private func observe(_ item: AVPlayerItem) {
@@ -169,8 +183,8 @@ final class RezkaPlayerViewController: AVPlayerViewController {
                 player?.seek(to: CMTime(seconds: pendingSeek, preferredTimescale: 600))
             }
         case .failed:
-            if !usingFallback, let quality, quality.fallbackURL != nil {
-                play(quality, at: pendingSeek ?? currentPosition, fallback: true)
+            if let quality, sourceIndex + 1 < quality.sources.count {
+                play(quality, at: pendingSeek ?? currentPosition, source: sourceIndex + 1)
             } else {
                 spinner.stopAnimating()
                 showError(item.error ?? RezkaError.noStreams)

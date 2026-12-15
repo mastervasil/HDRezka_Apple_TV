@@ -281,7 +281,7 @@ final class RezkaClient {
         try await quickInfo(postId: postId).imdb.flatMap { Double($0.value.replacingOccurrences(of: ",", with: ".")) }
     }
 
-    func stream(postId: String, translator: Translator, seasonId: String?, episodeId: String?, favs: String) async throws -> StreamInfo {
+    func stream(postId: String, translator: Translator, seasonId: String?, episodeId: String?, favs: String, format: StreamFormat) async throws -> StreamInfo {
         var form = ["id": postId, "translator_id": translator.id, "favs": favs]
         if let seasonId, let episodeId {
             form["season"] = seasonId
@@ -298,7 +298,7 @@ final class RezkaClient {
         guard let encoded = json["url"] as? String, !encoded.isEmpty else { throw RezkaError.noStreams }
         guard let decoded = StreamDecoder.decode(encoded) else { throw RezkaError.parsing(String(localized: "ссылка на видео")) }
 
-        let qualities = StreamDecoder.qualities(from: decoded)
+        let qualities = StreamDecoder.qualities(from: decoded, format: format)
         guard !qualities.isEmpty else { throw RezkaError.noStreams }
         return StreamInfo(
             qualities: qualities,

@@ -2215,6 +2215,16 @@
         }
       }
     },
+    "Формат потока": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stream Format"
+          }
+        }
+      }
+    },
     "Качество по умолчанию": {
       "localizations": {
         "en": {
