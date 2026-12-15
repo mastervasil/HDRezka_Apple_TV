@@ -89,10 +89,14 @@ enum StreamDecoder {
 
     /// Prefers the plain `.mp4` file over the `:hls:manifest.m3u8` wrapper: it seeks reliably in AVPlayer.
     private static func progressiveURL(_ string: String) -> URL? {
-        if let range = string.range(of: ".mp4") {
-            return URL(string: String(string[..<range.upperBound]))
+        guard var components = URLComponents(string: string) else { return nil }
+        // Only remove the wrapper from the path. The CDN may sign the encoded query.
+        let wrapper = ":hls:manifest.m3u8"
+        let path = components.percentEncodedPath
+        if path.lowercased().hasSuffix(".mp4" + wrapper) {
+            components.percentEncodedPath = String(path.dropLast(wrapper.count))
         }
-        return URL(string: string)
+        return components.url
     }
 
     /// Splits `[label]value,[label]value`; returns the plain label, the raw label HTML and the value.
