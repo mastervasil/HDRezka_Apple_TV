@@ -34,7 +34,7 @@ enum PlayerPresenter {
 
 /// Full-screen player: system transport bar plus quality/subtitle menus and a WebVTT overlay
 /// (HDrezka serves subtitles as separate files that AVPlayer cannot attach to an MP4 by itself).
-final class RezkaPlayerViewController: AVPlayerViewController {
+final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewControllerDelegate {
     private var request: PlaybackRequest
     private var stream: StreamInfo?
     private var quality: StreamQuality?
@@ -44,7 +44,15 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     private var speed: Float = 1
 
     private var forecast = BufferForecast()
+    private var reserveReason: ReserveReason = .tracking
+    private var health = StreamHealth()
+    private var rewind = StallRewind()
     private var reserve: StreamReserve?
+    private var pauseRepair: PausedRecovery?
+    private var pauseStandby: StreamReserve?
+    private var preparedDuringPause = false
+    private var pausedPosition: Double?
+    private var pauseStarts: [Double] = []
     private var metricsTask: Task<Void, Never>?
     private var lastSegment: SegmentSample?
     private var underMemoryPressure = false
@@ -97,6 +105,7 @@ final class RezkaPlayerViewController: AVPlayerViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        delegate = self
         videoGravity = .resizeAspect
         appliesPreferredDisplayCriteriaAutomatically = true
         player = AVPlayer()
@@ -158,6 +167,9 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     }
 
     private func play(_ quality: StreamQuality, at position: Double, source: Int = 0, recovering: Bool = false) {
+        clearPauseRepair()
+        preparedDuringPause = false
+        pausedPosition = nil
         cancelReserve()
         self.quality = quality
         sourceIndex = source
@@ -217,6 +229,13 @@ final class RezkaPlayerViewController: AVPlayerViewController {
             }
         case .failed:
             report(.failed, error: (item.error as NSError?)?.code)
+            // AVPlayer also pauses automatically on initial load failure. Preserve the
+            // normal source fallback unless a pause was observed on a ready item.
+            if pauseRepair != nil { return }
+            if transport == .paused, pausedPosition != nil {
+                failedWhilePaused(item)
+                return
+            }
             if let quality, sourceIndex + 1 < quality.sources.count {
                 play(quality, at: pendingSeek ?? currentPosition, source: sourceIndex + 1, recovering: isRecovering)
             } else {
@@ -402,6 +421,7 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     }
 
     private func tick(_ time: Double) {
+        correctRewindIfNeeded()
         // Back up the boundary observer if its callback is delayed. Never detach inside a tick.
         if let candidate = reserve, abs(time - candidate.plan.target) < 0.26 {
             DispatchQueue.main.async { [weak self, weak candidate] in
@@ -429,11 +449,23 @@ final class RezkaPlayerViewController: AVPlayerViewController {
             DispatchQueue.main.async {
                 guard let self, let player, self.player === player, !self.isTornDown else { return }
                 if state != .playing {
+                    if state == .paused {
+                        if player.timeControlStatus == .paused, player.currentItem?.status == .readyToPlay {
+                            self.pausedPosition = self.currentPosition
+                        }
+                        self.rewind.clear()
+                        self.health = StreamHealth()
+                    }
                     self.frozenVideoWatchdog?.reset()
-                    self.cancelReserve()
+                    self.cancelReserve(.notPlaying)
                 }
                 self.stall.reset()
                 self.report(.transport)
+                if player.timeControlStatus == .playing {
+                    self.preparedDuringPause = false
+                    self.pausedPosition = nil
+                }
+                if self.pauseRepair != nil { self.checkPauseRepair() }
             }
         }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] timer in
@@ -460,13 +492,30 @@ final class RezkaPlayerViewController: AVPlayerViewController {
             center.addObserver(forName: name, object: item, queue: .main) { [weak self, weak item] note in
                 MainActor.assumeIsolated {
                     guard let self, !self.isTornDown, let item, item === self.player?.currentItem else { return }
-                    if event == .seek {
-                        self.cancelReserve()
+                    let now = CACurrentMediaTime()
+                    var code = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.code
+                    if event == .errorLog {
+                        code = item.errorLog()?.events.last?.errorStatusCode
+                        self.health.noteError(code, at: now)
+                    } else if event == .stalled, self.transport != .paused,
+                              self.frozenVideoWatchdog != nil, !self.isRecovering, self.pendingSeek == nil,
+                              (item.asset as? AVURLAsset)?.url.pathExtension.lowercased() == "m3u8",
+                              self.health.timedOut(at: now) || (self.health.age(at: now) ?? 0) >= 20 {
+                        self.rewind.stalled(at: now, position: self.currentPosition, ahead: self.contiguousBuffer)
+                    } else if event == .seek {
+                        self.rewind.jump(at: now, to: self.currentPosition)
+                        self.health = StreamHealth()
+                        self.cancelReserve(.seeking)
                         self.stall.reset()
                         self.frozenVideoWatchdog?.reset()
                     }
-                    let code = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError)?.code
                     self.report(event, error: code)
+                    if event == .failedToEnd {
+                        self.failedWhilePaused(item)
+                    } else if event == .seek, let repair = self.pauseRepair,
+                              !repair.matches(self.currentPosition) {
+                        self.clearPauseRepair()
+                    }
                 }
             }
         }
@@ -482,14 +531,16 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         }
     }
 
-    private var contiguousBuffer: Double {
+    private var contiguousBuffer: Double { bufferAhead(at: currentPosition) }
+
+    private func bufferAhead(at position: Double) -> Double {
         let ranges = player?.currentItem?.loadedTimeRanges.map {
             ($0.timeRangeValue.start.seconds, $0.timeRangeValue.end.seconds)
         } ?? []
-        return PlaybackSample.bufferAhead(currentPosition, ranges: ranges)
+        return PlaybackSample.bufferAhead(position, ranges: ranges)
     }
 
-    private func report(_ event: PlaybackSample.Event, error: Int? = nil) {
+    private func report(_ event: PlaybackSample.Event, error: Int? = nil, target: Double? = nil) {
         guard PlaybackDiagnostics.enabled, let player else { return }
         let now = CACurrentMediaTime()
         // Coalesce bursts from repeated errors, scrubbing and transport changes.
@@ -516,8 +567,14 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         sample.attempt = recoveryAttempts.count
         sample.errorCode = error
         sample.build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
-        if let reserve {
+        sample.full = item?.isPlaybackBufferFull
+        sample.successAge = health.age(at: now)
+        sample.timeoutAge = health.timeout.map { max(0, now - $0) }
+        sample.reserveReason = reserveReason
+        sample.target = target
+        if let reserve = pauseStandby ?? reserve {
             sample.backupAhead = reserve.ahead
+            if reserve.position.isFinite { sample.backupPosition = reserve.position }
             sample.target = reserve.plan.target
         }
         if let lastSegment {
@@ -544,26 +601,30 @@ final class RezkaPlayerViewController: AVPlayerViewController {
 
     private func checkClock() {
         let now = CACurrentMediaTime()
+        if pauseRepair != nil {
+            checkPauseRepair()
+            if pauseRepair != nil { return }
+        }
         guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
-              presentedViewController == nil, let item = player?.currentItem,
+              presentedViewController == nil, let original = player, let item = original.currentItem,
               transport == .playing || transport == .waiting else {
-            cancelReserve()
+            rewind.clear()
+            cancelReserve(.inactive)
             stall.reset()
             return
         }
-        if now - lastHeartbeat >= (transport == .waiting || reserve != nil ? 2 : 15) {
+        checkReserve(now: now, player: original, item: item)
+        guard original === player else { return }
+        let risk = health.timedOut(at: now) || ((health.age(at: now) ?? 0) > 20 && contiguousBuffer < 45)
+        if now - lastHeartbeat >= (transport == .waiting || reserve != nil || risk ? 2 : 15) {
             lastHeartbeat = now
             report(.heartbeat)
         }
         guard item.status == .readyToPlay, !isRecovering, pendingSeek == nil,
               !isPreviewClip, currentDuration - currentPosition > 3 else {
-            cancelReserve()
             stall.reset()
             return
         }
-        let original = player
-        checkReserve(now: now, item: item)
-        guard original === player else { return }
         if stall.blocked(at: now, position: currentPosition, ahead: contiguousBuffer, state: transport) {
             report(.blocked)
             guard frozenVideoWatchdog != nil, !recoveryGaveUp else { return }
@@ -571,9 +632,134 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         }
     }
 
+    // AVKit sends this only for user navigation. Never undo a skip or scrub.
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              willResumePlaybackAfterUserNavigatedFrom oldTime: CMTime, to targetTime: CMTime) {
+        clearPauseRepair()
+        pausedPosition = nil
+        rewind.userNavigated(at: CACurrentMediaTime())
+        health = StreamHealth()
+        cancelReserve(.userNavigation)
+    }
+
+    private func correctRewindIfNeeded() {
+        guard rewind.needsCheck, !isTornDown, !isRecovering, pendingSeek == nil,
+              !isPreviewClip, !recoveryGaveUp, frozenVideoWatchdog != nil,
+              let player, player.timeControlStatus == .playing, !player.isExternalPlaybackActive,
+              player.currentItem?.status == .readyToPlay, presentedViewController == nil,
+              viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else { return }
+        let position = currentPosition
+        guard let target = rewind.correction(at: CACurrentMediaTime(), position: position,
+                                             ahead: bufferAhead(at: position)) else { return }
+        report(.rewindCorrection, target: target)
+        // The target is already buffered. No reload or play() in a completion callback.
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    // MARK: Terminal failure while paused
+
+    private func clearPauseRepair() {
+        if pauseRepair != nil { report(.pauseCancelled) }
+        pauseStandby?.detach()
+        pauseStandby = nil
+        pauseRepair = nil
+    }
+
+    private func failedWhilePaused(_ item: AVPlayerItem) {
+        guard !isTornDown, pauseRepair == nil, transport == .paused,
+              frozenVideoWatchdog != nil, !recoveryGaveUp, !isRecovering,
+              pendingSeek == nil, item === player?.currentItem, !isPreviewClip,
+              let quality, quality.sources.indices.contains(sourceIndex),
+              quality.sources[sourceIndex].pathExtension.lowercased() == "m3u8",
+              let position = item.status == .failed ? pausedPosition : player?.currentTime().seconds,
+              position.isFinite, position >= 0,
+              currentDuration == 0 || currentDuration - position > 3 else { return }
+        let now = CACurrentMediaTime()
+        cancelReserve(.notPlaying)
+        pauseRepair = PausedRecovery(position: position, duration: currentDuration, started: now)
+        pauseStarts.removeAll { now - $0 >= Self.recoveryWindow }
+        guard !preparedDuringPause, pauseStarts.count < Self.maximumRecoveries,
+              !underMemoryPressure, player?.isExternalPlaybackActive == false,
+              viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+              UserDefaults.standard.object(forKey: "proactiveHLS") as? Bool ?? true else {
+            report(.pauseDeferred, target: position)
+            return
+        }
+        preparedDuringPause = true
+        pauseStarts.append(now)
+        let plan = BufferForecast.Plan(edge: position, target: position, rate: Double(speed))
+        let standby = StreamReserve(plan: plan, url: quality.sources[sourceIndex],
+                                    source: sourceIndex, started: now)
+        pauseStandby = standby
+        report(.pausePrepare)
+        standby.prime()
+    }
+
+    /// Re-read transport on the main thread. A delayed completion never owns play intent.
+    private func checkPauseRepair() {
+        guard var repair = pauseRepair, !isTornDown, let primary = player,
+              let item = primary.currentItem else { clearPauseRepair(); return }
+        let position = item.status == .failed ? repair.position : primary.currentTime().seconds
+        guard position.isFinite, !primary.isExternalPlaybackActive else { clearPauseRepair(); return }
+        guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive else {
+            deferPauseRepair()
+            return
+        }
+        if underMemoryPressure { deferPauseRepair() }
+        guard presentedViewController == nil else {
+            if CACurrentMediaTime() - repair.started > 20 { deferPauseRepair() }
+            return
+        }
+        let status: PausedRecovery.Candidate
+        if let standby = pauseStandby, !standby.failed, standby.item.status != .failed,
+           standby.player.status != .failed, standby.source == sourceIndex {
+            let ready = standby.prepared && standby.player.rate == 0 &&
+                standby.item.status == .readyToPlay && standby.player.status == .readyToPlay &&
+                repair.usable(position: standby.position, duration: standby.item.duration.seconds,
+                              ahead: standby.ahead)
+            status = ready ? .ready : .preparing
+        } else {
+            status = .failed
+        }
+        let action = repair.action(at: CACurrentMediaTime(), current: position, state: transport,
+                                   rate: Double(primary.rate), candidate: status)
+        pauseRepair = repair
+        switch action {
+        case .wait: break
+        case .discard: clearPauseRepair()
+        case .deferUntilPlay: deferPauseRepair()
+        case .reload:
+            guard primary.timeControlStatus != .paused, primary.rate > 0 else { return }
+            report(.pauseReload, target: repair.position)
+            pauseRepair = nil
+            pauseStandby?.detach()
+            pauseStandby = nil
+            recover(at: repair.position)
+        case .replacePaused, .replacePlaying:
+            guard let standby = pauseStandby else { return }
+            let paused = action == .replacePaused
+            guard paused ? (primary.timeControlStatus == .paused && primary.rate == 0)
+                         : (primary.timeControlStatus != .paused && primary.rate > 0) else { return }
+            let rate = primary.rate
+            pauseRepair = nil
+            pauseStandby = nil
+            promote(standby, replacing: primary, rate: paused ? nil : rate)
+            report(paused ? .pausePrepared : .pauseResume, target: repair.position)
+        }
+    }
+
+    private func deferPauseRepair() {
+        guard let standby = pauseStandby else { return }
+        report(.pauseDeferred)
+        standby.detach()
+        pauseStandby = nil
+    }
+
     // MARK: Preventing buffer depletion
 
-    private func cancelReserve() {
+    private func cancelReserve(_ reason: ReserveReason = .changed) {
+        reserveReason = reason
         forecast.reset()
         guard let reserve else { return }
         report(.reserveCancelled)
@@ -590,32 +776,48 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         underMemoryPressure = true
-        cancelReserve()
+        deferPauseRepair()
+        cancelReserve(.memory)
         player?.currentItem?.preferredForwardBufferDuration = 0
     }
 
-    private func checkReserve(now: Double, item: AVPlayerItem) {
-        guard let player, player.timeControlStatus == .playing, player.rate > 0,
-              !player.isExternalPlaybackActive, !underMemoryPressure,
-              !recoveryGaveUp, frozenVideoWatchdog != nil, let quality,
-              quality.sources.indices.contains(sourceIndex),
-              quality.sources[sourceIndex].pathExtension.lowercased() == "m3u8",
-              UserDefaults.standard.object(forKey: "proactiveHLS") as? Bool ?? true else {
-            cancelReserve()
+    private func reserveBlock(_ player: AVPlayer, item: AVPlayerItem) -> ReserveReason? {
+        if item.status != .readyToPlay { return .notReady }
+        if isRecovering { return .recovering }
+        if pendingSeek != nil { return .seeking }
+        if isPreviewClip { return .preview }
+        if currentDuration - currentPosition <= 3 { return .nearEnd }
+        if player.timeControlStatus != .playing || player.rate <= 0 { return .notPlaying }
+        if player.isExternalPlaybackActive { return .external }
+        if underMemoryPressure { return .memory }
+        if recoveryGaveUp { return .limit }
+        guard frozenVideoWatchdog != nil,
+              UserDefaults.standard.object(forKey: "proactiveHLS") as? Bool ?? true else { return .disabled }
+        guard let quality, quality.sources.indices.contains(sourceIndex) else { return .unavailable }
+        if quality.sources[sourceIndex].pathExtension.lowercased() != "m3u8" { return .notHLS }
+        return nil
+    }
+
+    private func checkReserve(now: Double, player: AVPlayer, item: AVPlayerItem) {
+        if let reason = reserveBlock(player, item: item) {
+            cancelReserve(reason)
             return
         }
         if reserve != nil {
             examineReserve()
             return
         }
-        guard !item.isPlaybackBufferFull else { forecast.reset(); return }
-        guard let plan = forecast.evaluate(now: now, position: currentPosition, ahead: contiguousBuffer,
-                                          speed: Double(player.rate), duration: currentDuration) else { return }
-        // A fresh connection to the same rendition keeps timestamps and track selection aligned.
+        let position = currentPosition
+        let plan = forecast.evaluate(now: now, position: position, ahead: bufferAhead(at: position),
+                                     speed: Double(player.rate), duration: currentDuration,
+                                     health: health, full: item.isPlaybackBufferFull)
+        reserveReason = forecast.reason
+        guard let plan, let quality else { return }
         let candidate = StreamReserve(plan: plan, url: quality.sources[sourceIndex],
                                       source: sourceIndex, started: now)
         reserve = candidate
         report(.reserveStart)
+        reserveReason = .preparing
         candidate.start(alongside: player) { [weak self, weak candidate] in
             DispatchQueue.main.async {
                 guard let self, let candidate, self.reserve === candidate else { return }
@@ -628,19 +830,30 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         guard let candidate = reserve else { return }
         let position = currentPosition
         let plan = candidate.plan
-        guard !isTornDown, !isRecovering, pendingSeek == nil,
-              presentedViewController == nil,
+        guard !isTornDown, presentedViewController == nil,
               viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
-              let primary = player, primary.timeControlStatus == .playing, !primary.isExternalPlaybackActive,
-              primary.currentItem?.status == .readyToPlay, sourceIndex == candidate.source,
-              !candidate.failed, candidate.item.status != .failed, candidate.player.status != .failed,
-              CACurrentMediaTime() - candidate.started < 35,
-              plan.stillNeeded(position: position, ahead: contiguousBuffer, speed: Double(primary.rate))
-        else { cancelReserve(); return }
-        guard candidate.prepared, candidate.player.rate == 0, candidate.item.status == .readyToPlay,
-              abs(candidate.item.duration.seconds - currentDuration) < 0.5,
-              plan.canSwitch(position: plan.target, candidate: candidate.position, buffered: candidate.ahead)
-        else { return }
+              let primary = player, let current = primary.currentItem else { cancelReserve(.inactive); return }
+        if let reason = reserveBlock(primary, item: current) { cancelReserve(reason); return }
+        guard !candidate.failed, candidate.item.status != .failed, candidate.player.status != .failed
+        else { cancelReserve(.failed); return }
+        guard CACurrentMediaTime() - candidate.started < 45 else { cancelReserve(.expired); return }
+        let ahead = bufferAhead(at: position)
+        guard sourceIndex == candidate.source,
+              plan.stillNeeded(position: position, ahead: ahead, speed: Double(primary.rate))
+        else {
+            if position + ahead > plan.edge + 0.35 { cancelReserve(.refilled) }
+            else if position > plan.target + 0.25 { cancelReserve(.missed) }
+            else { cancelReserve(.changed) }
+            return
+        }
+        guard candidate.prepared, candidate.player.rate == 0, candidate.item.status == .readyToPlay
+        else { reserveReason = .preparing; return }
+        guard abs(candidate.item.duration.seconds - currentDuration) < 0.5,
+              abs(candidate.position - plan.target) <= 0.09
+        else { reserveReason = .misaligned; return }
+        guard plan.canSwitch(position: plan.target, candidate: candidate.position, buffered: candidate.ahead)
+        else { reserveReason = .insufficient; return }
+        reserveReason = .ready
         if !candidate.announced {
             candidate.announced = true
             report(.reserveReady)
@@ -648,16 +861,21 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         guard plan.canSwitch(position: currentPosition, candidate: candidate.position, buffered: candidate.ahead)
         else { return }
 
-        // Preserve the prefilled player. Moving its item to a different AVPlayer discards the preroll.
+        let rate = primary.rate
+        guard rate > 0, primary.timeControlStatus == .playing else { cancelReserve(); return }
+        report(.handoff)
+        reserve = nil
+        promote(candidate, replacing: primary, rate: rate)
+        report(.handoffResult)
+    }
+
+    // Preserve the prefilled player. A nil rate keeps the replacement on pause.
+    private func promote(_ candidate: StreamReserve, replacing primary: AVPlayer, rate: Float?) {
         let target = candidate.player
         let item = candidate.item
         let wasMuted = primary.isMuted
         let volume = primary.volume
-        let rate = primary.rate
-        guard rate > 0, primary.timeControlStatus == .playing else { cancelReserve(); return }
-        report(.handoff)
         candidate.detach(promoting: true)
-        reserve = nil
         forecast.reset()
         stall.reset()
         lastTickTime = nil
@@ -670,14 +888,18 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         target.allowsExternalPlayback = primary.allowsExternalPlayback
         item.preferredForwardBufferDuration = forwardBuffer(for: item)
         player = target
+        pausedPosition = rate == nil ? candidate.plan.target : nil
+        if rate == nil { target.pause() }
         target.isMuted = wasMuted
         observe(item)
         monitorPlayback()
-        target.playImmediately(atRate: rate)
+        if let rate {
+            preparedDuringPause = false
+            target.playImmediately(atRate: rate)
+        }
         frozenVideoWatchdog?.attach(to: item, recovering: false)
         primary.replaceCurrentItem(with: nil)
         loadArtwork(for: item)
-        report(.handoffResult)
     }
 
     private func stopObserving(_ old: AVPlayer) {
@@ -700,7 +922,11 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     private func monitorSegments(_ item: AVPlayerItem) {
         metricsTask?.cancel()
         lastSegment = nil
-        guard PlaybackDiagnostics.enabled, (item.asset as? AVURLAsset)?.url.pathExtension.lowercased() == "m3u8" else { return }
+        health = StreamHealth()
+        rewind = StallRewind()
+        reserveReason = .tracking
+        // The player needs request health even when writing the local journal is disabled.
+        guard (item.asset as? AVURLAsset)?.url.pathExtension.lowercased() == "m3u8" else { return }
         let events = item.metrics(forType: AVMetricHLSMediaSegmentRequestEvent.self)
         metricsTask = Task { [weak self, weak item] in
             do {
@@ -711,6 +937,8 @@ final class RezkaPlayerViewController: AVPlayerViewController {
                     let transaction = metrics?.transactionMetrics.last
                     let status = (transaction?.response as? HTTPURLResponse)?.statusCode
                     let error = (request.errorEvent?.error as NSError?)?.code
+                    self.health.noteSegment(status: status, error: error, at: CACurrentMediaTime())
+                    guard PlaybackDiagnostics.enabled else { continue }
                     let timing = SegmentTiming(
                         cached: request.wasReadFromCache || transaction?.resourceFetchType == .localCache,
                         start: transaction?.requestStartDate, end: transaction?.responseEndDate,
@@ -787,6 +1015,7 @@ final class RezkaPlayerViewController: AVPlayerViewController {
     }
 
     private func resetFrozenVideoRecovery() {
+        clearPauseRepair()
         isRecovering = false
         recoveryGaveUp = false
         recoveryAttempts.removeAll()
@@ -963,6 +1192,7 @@ final class RezkaPlayerViewController: AVPlayerViewController {
         }
         loadTask?.cancel()
         subtitleTask?.cancel()
+        clearPauseRepair()
         cancelReserve()
         if let player { stopObserving(player) }
         player?.pause()

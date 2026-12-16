@@ -39,7 +39,8 @@ struct SegmentSample {
 struct PlaybackSample: Encodable {
     enum Event: String, Encodable {
         case reserveStart, reserveReady, reserveCancelled, handoff, handoffResult
-        case segmentWarning, metricsEnded
+        case segmentWarning, metricsEnded, rewindCorrection
+        case pausePrepare, pausePrepared, pauseDeferred, pauseCancelled, pauseResume, pauseReload
         case open, ready, transport, seek, stalled, errorLog, failed, failedToEnd
         case heartbeat, frozen, blocked, retry, limit, end, close, streamError
     }
@@ -72,6 +73,11 @@ struct PlaybackSample: Encodable {
     var segmentStatus: Int?
     var segmentCode: Int?
     var segmentAge: Double?
+    var successAge: Double?
+    var timeoutAge: Double?
+    var reserveReason: ReserveReason?
+    var full: Bool?
+    var backupPosition: Double?
 
     // Count only the loaded interval that actually contains the playhead.
     static func bufferAhead(_ position: Double, ranges: [(Double, Double)]) -> Double {

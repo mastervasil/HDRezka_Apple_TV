@@ -104,3 +104,108 @@ for window in 0..<6 {
 }
 precondition(starts == 3)
 print("HLS reserve plan, timing, cancellation and rate limit OK")
+
+// A request timed out, but AVPlayer kept claiming it could continue.
+// Include the stronger case where "full" stays true until the underrun.
+for full in [false, true] {
+    for (edge, timeoutAhead, stall, jump, delay) in [
+        (299.85, 55.5, 299.76, 294.0, 0.49),
+        (425.92, 58.7, 425.78, 420.0, 0.65)
+    ] {
+        var health = StreamHealth()
+        health.noteSegment(status: 200, error: nil, at: 0)
+        var predictor = BufferForecast()
+        var triggered: BufferForecast.Plan?
+        for t in 0...75 {
+            let now = Double(t)
+            let ahead = 75 - now
+            if ahead <= timeoutAhead && health.timeout == nil { health.noteError(-1001, at: now) }
+            if let plan = predictor.evaluate(now: now, position: edge - ahead, ahead: ahead,
+                                              speed: 1, duration: 3600, health: health, full: full) {
+                precondition(triggered == nil && predictor.reason == .timeout)
+                precondition(ahead == 40 && abs(plan.target - (edge - 4)) < 0.001)
+                precondition(plan.canSwitch(position: plan.target, candidate: plan.target, buffered: 8))
+                precondition(!plan.canSwitch(position: plan.target, candidate: plan.target, buffered: 4))
+                triggered = plan
+            }
+        }
+        precondition(triggered != nil)
+        var rewind = StallRewind()
+        rewind.stalled(at: 75, position: stall, ahead: edge - stall)
+        rewind.jump(at: 75.2, to: stall + 0.1)
+        rewind.jump(at: 75 + delay, to: jump)
+        precondition(rewind.correction(at: 75.9, position: jump, ahead: 0) == nil)
+        precondition(rewind.correction(at: 76, position: jump + 0.2, ahead: 4) == nil)
+        precondition(rewind.correction(at: 76.3, position: jump + 0.5, ahead: 10) == stall)
+        precondition(rewind.correction(at: 76.4, position: jump + 0.6, ahead: 12) == nil)
+        rewind.stalled(at: 80, position: stall, ahead: 0)
+        precondition(!rewind.needsCheck)
+    }
+}
+var h = StreamHealth()
+h.noteSegment(status: 200, error: nil, at: 1)
+h.noteSegment(status: nil, error: -1001, at: 23)
+h.noteSegment(status: 503, error: nil, at: 24)
+precondition(h.timedOut(at: 25) && h.age(at: 25) == 24 && !h.timedOut(at: 114))
+h.noteSegment(status: 206, error: nil, at: 28)
+precondition(!h.timedOut(at: 29) && h.age(at: 29) == 1)
+var f = BufferForecast()
+for second in 0...120 {
+    // An old segment, timeout or full flag alone must not trigger on a moving frontier.
+    let t = Double(second)
+    if second == 35 { h.noteError(-1001, at: t) }
+    precondition(f.evaluate(now: t, position: t, ahead: 23 - Double(second % 6), speed: 1,
+                            duration: 3600, health: h, full: true) == nil)
+}
+h.noteSegment(status: 200, error: nil, at: 125)
+f = BufferForecast()
+precondition(f.evaluate(now: 145, position: 10, ahead: 35, speed: 1, duration: 100, health: h, full: true) == nil)
+precondition(f.evaluate(now: 153, position: 18, ahead: 27, speed: 1, duration: 100, health: h, full: true) != nil)
+precondition(f.reason == .staleSegment)
+for action in ["pause", "user", "forward", "long", "late", "small", "expired", "noJump"] {
+    var r = StallRewind()
+    r.stalled(at: 20, position: 120, ahead: 0.1)
+    if action != "noJump" {
+        let target: Double = ["forward": 126.0, "long": 110.0, "small": 118.0][action] ?? 114
+        r.jump(at: action == "late" ? 22 : 20.3, to: target)
+    }
+    if action == "pause" { r.clear() }
+    if action == "user" { r.userNavigated(at: 20.6) }
+    precondition(r.correction(at: action == "expired" ? 24 : 20.9, position: 115, ahead: 12) == nil)
+}
+print("Timeout, stale segments, full flag, rollback and user navigation OK")
+
+// Simulate a failed HLS session with apparently buffered data during a long pause.
+let stoppedAt = 150.25
+func pauseCase() -> PausedRecovery {
+    PausedRecovery(position: stoppedAt, duration: 3600, started: 32.8)
+}
+var repair = pauseCase()
+precondition(repair.usable(position: stoppedAt - 0.001, duration: 3600, ahead: 3))
+precondition(!repair.usable(position: stoppedAt, duration: 3600, ahead: 0.5))
+precondition(!repair.usable(position: stoppedAt - 5.8, duration: 3600, ahead: 80))
+precondition(!repair.usable(position: stoppedAt, duration: 3610, ahead: 80))
+precondition(!repair.usable(position: stoppedAt, duration: .nan, ahead: 80))
+precondition(repair.action(at: 33, current: stoppedAt, state: .paused, rate: 0, candidate: .preparing) == .wait)
+precondition(repair.action(at: 36, current: stoppedAt, state: .paused, rate: 0, candidate: .ready) == .replacePaused)
+precondition(repair.action(at: 36, current: stoppedAt, state: .waiting, rate: 0, candidate: .ready) == .wait)
+precondition(repair.action(at: 36, current: stoppedAt, state: .waiting, rate: 1, candidate: .ready) == .replacePlaying)
+precondition(repair.action(at: 36, current: stoppedAt - 10, state: .waiting, rate: 1, candidate: .ready) == .discard)
+precondition(repair.action(at: 36, current: stoppedAt + 0.4, state: .playing, rate: 1, candidate: .failed) == .discard)
+repair = pauseCase()
+precondition(repair.action(at: 53, current: stoppedAt, state: .paused, rate: 0, candidate: .preparing) == .deferUntilPlay)
+precondition(repair.action(at: 245.0, current: stoppedAt, state: .waiting, rate: 1, candidate: .failed) == .reload)
+repair = pauseCase()
+precondition(repair.action(at: 34, current: stoppedAt, state: .waiting, rate: 1, candidate: .preparing) == .wait)
+precondition(repair.action(at: 34.66, current: stoppedAt, state: .paused, rate: 0, candidate: .preparing) == .wait)
+precondition(repair.action(at: 36, current: stoppedAt, state: .paused, rate: 0, candidate: .ready) == .replacePaused)
+precondition(repair.action(at: 37, current: stoppedAt, state: .waiting, rate: 1, candidate: .preparing) == .wait)
+precondition(repair.action(at: 38.6, current: stoppedAt, state: .waiting, rate: 1, candidate: .preparing) == .reload)
+for state in [PausedRecovery.Candidate.preparing, .failed, .ready] {
+    var pending = pauseCase()
+    for t in [33.0, 38, 53, 245.0, 265.0] {
+        let decision = pending.action(at: t, current: stoppedAt, state: .paused, rate: 0, candidate: state)
+        precondition(decision != .replacePlaying && decision != .reload)
+    }
+}
+print("Paused HLS failure, readiness, timeout, Play/Pause races and scrubbing OK")
