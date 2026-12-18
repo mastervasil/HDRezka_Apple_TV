@@ -49,6 +49,12 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var rewind = StallRewind()
     private var reserve: StreamReserve?
     private var pauseRepair: PausedRecovery?
+    private var pausedResume = PausedResume()
+    private var correctingResume = false
+    private var streamRates = StreamRates()
+    private var displayedRates = PlaybackRates()
+    private var didEnd = false
+    private var episodePlayback = EpisodePlayback()
     private var pauseStandby: StreamReserve?
     private var preparedDuringPause = false
     private var pausedPosition: Double?
@@ -77,21 +83,25 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var endObserver: NSObjectProtocol?
     private var transportObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
-    private var loadedObservation: NSKeyValueObservation?
-    /// How much of the video has loaded, for the line under the title; nil until known.
-    private var loadedPercent: Int?
+    private var displayedBufferSeconds: Int?
     private var loadTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var remoteSaveTask: Task<Void, Never>?
 
     private var pendingSeek: Double?
     private var sourceIndex = 0
+    private let fastStartup = UserDefaults.standard.object(forKey: "fastStartup") as? Bool ?? true
+    private let showStreamRates = UserDefaults.standard.object(forKey: "showStreamRates") as? Bool ?? true
+    private static var startupHosts = StartupHosts()
+    private var startup: StartupRace?
+    private var startupTimer: Task<Void, Never>?
+    private var alternatePlayer: AVPlayer?
+    private var alternateStatus: NSKeyValueObservation?
     private var lastLocalSave = Date.distantPast
     private var lastRemoteSave = Date()
     private var isTornDown = false
-    /// For «Итоги»: where the last tick was, and whether this episode has counted as watched to the end.
+    /// Last tick counted towards viewing time.
     private var lastTickTime: Double?
-    private var finishNoted = false
 
     init(request: PlaybackRequest) {
         self.request = request
@@ -126,12 +136,14 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     // MARK: Loading
 
     private func load(startAt: Double?) {
+        // Only called when opening a title or changing episodes, never for a stream repair.
+        episodePlayback = EpisodePlayback()
+        cancelStartup()
         loadTask?.cancel()
         resetFrozenVideoRecovery()
         stall.reset()
-        finishNoted = false
         lastTickTime = nil
-        loadedPercent = nil
+        displayedBufferSeconds = nil
         spinner.startAnimating()
         cues = []
         subtitleLabel.attributedText = nil
@@ -166,27 +178,46 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
-    private func play(_ quality: StreamQuality, at position: Double, source: Int = 0, recovering: Bool = false) {
+    private func play(_ quality: StreamQuality, at position: Double, source: Int? = nil, recovering: Bool = false) {
+        cancelStartup()
         clearPauseRepair()
         preparedDuringPause = false
         pausedPosition = nil
         cancelReserve()
+        pausedResume.clear()
+        correctingResume = false
+        didEnd = false
+        displayedRates = PlaybackRates()
         self.quality = quality
-        sourceIndex = source
+        if let source {
+            sourceIndex = source
+        } else if !fastStartup {
+            sourceIndex = 0
+        } else {
+            let now = CACurrentMediaTime()
+            let order = Self.startupHosts.order(quality.sources, at: now)
+            startup = StartupRace(order: order, now: now)
+            sourceIndex = order[0]
+            scheduleStartupCheck()
+        }
         isRecovering = recovering
         pendingSeek = position > (recovering ? 0 : 1) ? position : nil
         stall.reset()
-        loadedPercent = nil
+        displayedBufferSeconds = nil
         lastTickTime = nil
         if recovering {
             showSubtitle(nil)
             spinner.startAnimating()
         }
 
-        let item = AVPlayerItem(url: quality.sources[source])
+        openSource(quality.sources[sourceIndex])
+    }
+
+    private func openSource(_ url: URL) {
+        let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = forwardBuffer(for: item)
         item.externalMetadata = metadata()
-        frozenVideoWatchdog?.attach(to: item, recovering: recovering)
+        frozenVideoWatchdog?.attach(to: item, recovering: isRecovering)
         observe(item)
         player?.replaceCurrentItem(with: item)
         // A later remote pause must win. Never call play() from a delayed seek callback.
@@ -195,12 +226,123 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         loadArtwork(for: item)
     }
 
+    // MARK: Slow initial open
+
+    private func scheduleStartupCheck() {
+        startupTimer?.cancel()
+        startupTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            self?.checkStartup()
+        }
+    }
+
+    private func discardAlternate() {
+        alternateStatus = nil
+        alternatePlayer?.replaceCurrentItem(with: nil)
+        alternatePlayer = nil
+    }
+
+    private func cancelStartup() {
+        startupTimer?.cancel()
+        startupTimer = nil
+        startup = nil
+        discardAlternate()
+    }
+
+    private func checkStartup() {
+        guard !isTornDown, var race = startup, let quality, let primary = player,
+              let item = primary.currentItem, sourceIndex == race.primary else { return }
+        let now = CACurrentMediaTime()
+        let sources = quality.sources
+        let other = alternatePlayer?.currentItem
+        func state(_ item: AVPlayerItem) -> StartupRace.State {
+            switch item.status {
+            case .readyToPlay: return .ready
+            case .failed: return .failed
+            default: return .pending
+            }
+        }
+        let main = state(item)
+        // The primary status observer owns its normal ready callback and any resume seek.
+        if main == .ready { return }
+        guard viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+              presentedViewController == nil else { return }
+        let running = primary.timeControlStatus != .paused && primary.rate > 0
+        guard running || main == .failed else { return }
+        let alternate = race.alternate
+        let action = race.advance(at: now, main: main, other: other.map(state),
+                                  canRace: !underMemoryPressure && !primary.isExternalPlaybackActive)
+        if action == .discardAlternate {
+            report(.startupAlternateFailed, error: (other?.error as NSError?)?.code)
+        }
+        startup = race
+        switch action {
+        case .wait, .accept: break
+        case .parallel(let index):
+            let backup = AVPlayer()
+            backup.isMuted = true
+            backup.allowsExternalPlayback = false
+            let candidate = AVPlayerItem(url: sources[index])
+            candidate.preferredForwardBufferDuration = 6
+            alternatePlayer = backup
+            alternateStatus = candidate.observe(\.status, options: [.new]) { [weak self, weak candidate] _, _ in
+                DispatchQueue.main.async {
+                    guard let self, let candidate, candidate === self.alternatePlayer?.currentItem else { return }
+                    self.checkStartup()
+                }
+            }
+            report(.startupParallel)
+            backup.replaceCurrentItem(with: candidate)
+            scheduleStartupCheck()
+        case .discardAlternate:
+            if let alternate { Self.startupHosts.note(sources[alternate], slow: true, at: now) }
+            discardAlternate()
+            checkStartup()
+        case .replace(let index):
+            Self.startupHosts.note(sources[sourceIndex], slow: true, at: now)
+            report(.startupFallback)
+            sourceIndex = index
+            openSource(sources[index])
+            scheduleStartupCheck()
+        case .promote:
+            guard let target = alternatePlayer, let other, let alternate else { return }
+            Self.startupHosts.note(sources[sourceIndex], slow: true, at: now)
+            Self.startupHosts.note(sources[alternate], slow: false, at: now)
+            report(.startupAlternateReady)
+            // Adopt the actual prepared player. Reopening its URL would throw away the work.
+            alternatePlayer = nil
+            cancelStartup()
+            stopObserving(primary)
+            primary.pause()
+            primary.replaceCurrentItem(with: nil)
+            sourceIndex = alternate
+            target.defaultRate = speed
+            target.volume = primary.volume
+            target.isMuted = primary.isMuted
+            target.allowsExternalPlayback = primary.allowsExternalPlayback
+            other.preferredForwardBufferDuration = forwardBuffer(for: other)
+            other.externalMetadata = metadata()
+            player = target
+            frozenVideoWatchdog?.attach(to: other, recovering: false)
+            observe(other)
+            monitorPlayback()
+            loadArtwork(for: other)
+            statusChanged(other)
+            target.play()
+        case .exhausted:
+            report(.startupExhausted, error: (item.error as NSError?)?.code)
+            Self.startupHosts.note(sources[sourceIndex], slow: true, at: now)
+            cancelStartup()
+            primary.pause()
+            primary.replaceCurrentItem(with: nil)
+            spinner.stopAnimating()
+            showError(item.error ?? URLError(.timedOut))
+        }
+    }
+
     private func observe(_ item: AVPlayerItem) {
         statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             DispatchQueue.main.async { self?.statusChanged(item) }
-        }
-        loadedObservation = item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] item, _ in
-            DispatchQueue.main.async { self?.updateLoaded(item) }
         }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak item] _ in
@@ -218,6 +360,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         switch item.status {
         case .readyToPlay:
             report(.ready)
+            if startup != nil, let quality {
+                Self.startupHosts.note(quality.sources[sourceIndex], slow: false, at: CACurrentMediaTime())
+                cancelStartup()
+            }
             if isRecovering {
                 resumeAfterRecovery(item)
                 return
@@ -229,6 +375,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             }
         case .failed:
             report(.failed, error: (item.error as NSError?)?.code)
+            if startup != nil {
+                checkStartup()
+                return
+            }
             // AVPlayer also pauses automatically on initial load failure. Preserve the
             // normal source fallback unless a pause was observed on a ready item.
             if pauseRepair != nil { return }
@@ -248,20 +398,25 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
-    /// How much of the video has loaded, shown under the title until all of it has, so it is clear how
-    /// far a quick rewind can go.
-    private func updateLoaded(_ item: AVPlayerItem) {
-        let duration = currentDuration
-        guard item === player?.currentItem, duration > 0 else { return }
-        let seconds = item.loadedTimeRanges.map(\.timeRangeValue.duration.seconds)
-            .filter { $0.isFinite && $0 > 0 }
-            .reduce(0, +)
-        // The last fraction of a second is often never reported as loaded.
-        let percent = seconds >= duration - 1 ? 100 : min(Int(seconds / duration * 100), 99)
-        guard percent != loadedPercent else { return }
-        loadedPercent = percent
-        item.externalMetadata = item.externalMetadata.filter { $0.identifier != .iTunesMetadataTrackSubTitle }
-            + [metadataItem(.iTunesMetadataTrackSubTitle, subtitleLine as NSString)]
+    // Sample at the existing wall-clock tick even on pause. The playhead can
+    // advance without a range notification, and the buffer can grow at rate zero.
+    private func updateBufferLabel() {
+        guard !isTornDown, let item = player?.currentItem else { return }
+        let position = item.currentTime().seconds
+        let valid = item.status == .readyToPlay && position.isFinite && pendingSeek == nil &&
+            !isRecovering && pauseRepair == nil
+        let seconds = valid ? PlaybackInfo.seconds(bufferAhead(at: position)) : nil
+        let log = valid && showStreamRates ? item.accessLog()?.events.last : nil
+        let rates = !showStreamRates || !valid ? PlaybackRates() : streamRates.display(video: log?.averageVideoBitrate ?? 0, audio: log?.averageAudioBitrate ?? 0,
+                                        indicated: log?.indicatedBitrate ?? 0, observed: log?.observedBitrate ?? 0,
+                                        bytes: log?.numberOfBytesTransferred ?? 0,
+                                        mediaDuration: log?.segmentsDownloadedDuration ?? 0)
+        guard seconds != displayedBufferSeconds || rates != displayedRates else { return }
+        displayedBufferSeconds = seconds
+        displayedRates = rates
+        var items = item.externalMetadata.filter { $0.identifier != .iTunesMetadataTrackSubTitle }
+        if let subtitle = playbackSubtitle { items.append(subtitle) }
+        item.externalMetadata = items
     }
 
     private func itemDidFinish() {
@@ -272,10 +427,13 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             return
         }
         recordProgress(force: true, finished: true)
-        if nextEpisode() != nil {
+        didEnd = true
+        switch episodePlayback.endAction(hasNext: nextEpisode() != nil) {
+        case .advance:
             playNext()
-        } else {
-            dismiss(animated: true)
+        case .returnToPage:
+            // Dismiss only the modal player (and any controls), keeping the caller's navigation stack.
+            presentingViewController?.dismiss(animated: true)
         }
     }
 
@@ -313,6 +471,17 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         items.append(UIMenu(title: String(localized: "Скорость"), image: UIImage(systemName: "gauge.with.dots.needle.67percent"), options: .singleSelection, children: speeds))
 
         if nextEpisode() != nil {
+            let enabled = episodePlayback.autoplayNext
+            let choices = [true, false].map { value in
+                UIAction(title: value ? String(localized: "Включён") : String(localized: "Выключен"),
+                         state: value == enabled ? .on : .off) { [weak self] _ in
+                    self?.episodePlayback.autoplayNext = value
+                    self?.rebuildMenus()
+                }
+            }
+            items.append(UIMenu(title: String(localized: "Автопереход к следующей серии"),
+                                image: UIImage(systemName: enabled ? "play.square.stack.fill" : "play.square.stack"),
+                                options: .singleSelection, children: choices))
             items.append(UIAction(title: String(localized: "Следующая серия"), image: UIImage(systemName: "forward.end")) { [weak self] _ in
                 self?.playNext()
             })
@@ -324,7 +493,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private func switchQuality(_ option: StreamQuality) {
         guard option != quality else { return }
         QualityPreference.current = option.label
-        let position = pendingSeek ?? currentPosition
+        let position = pendingSeek ?? pausedResume.target ?? currentPosition
         resetFrozenVideoRecovery()
         play(option, at: position)
         rebuildMenus()
@@ -421,6 +590,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     }
 
     private func tick(_ time: Double) {
+        correctPausedResumeIfNeeded()
         correctRewindIfNeeded()
         // Back up the boundary observer if its callback is delayed. Never detach inside a tick.
         if let candidate = reserve, abs(time - candidate.plan.target) < 0.26 {
@@ -448,6 +618,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             let state = change.newValue
             DispatchQueue.main.async {
                 guard let self, let player, self.player === player, !self.isTornDown else { return }
+                self.correctPausedResumeIfNeeded()
                 if state != .playing {
                     if state == .paused {
                         if player.timeControlStatus == .paused, player.currentItem?.status == .readyToPlay {
@@ -509,6 +680,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                         self.stall.reset()
                         self.frozenVideoWatchdog?.reset()
                     }
+                    if event == .seek {
+                        self.correctPausedResumeIfNeeded()
+                        self.updateBufferLabel()
+                    }
                     self.report(event, error: code)
                     if event == .failedToEnd {
                         self.failedWhilePaused(item)
@@ -557,6 +732,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         let item = player.currentItem
         sample.hls = (item?.asset as? AVURLAsset)?.url.pathExtension.lowercased() == "m3u8"
         sample.source = sourceIndex
+        if let startup {
+            sample.startupSeconds = now - startup.started
+            sample.alternateSource = startup.alternate
+        }
         sample.qualityRank = quality?.rank ?? 0
         sample.seconds = currentPosition
         sample.ahead = contiguousBuffer
@@ -600,6 +779,8 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     }
 
     private func checkClock() {
+        if startup != nil { checkStartup() }
+        updateBufferLabel()
         let now = CACurrentMediaTime()
         if pauseRepair != nil {
             checkPauseRepair()
@@ -632,9 +813,35 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
+    // Called before the user's seek. In particular, allow an intentional return to zero.
+    func playerViewController(_ playerViewController: AVPlayerViewController,
+                              timeToSeekAfterUserNavigatedFrom oldTime: CMTime, to targetTime: CMTime) -> CMTime {
+        pausedResume.clear()
+        return targetTime
+    }
+
+    private func correctPausedResumeIfNeeded() {
+        guard pausedResume.target != nil, let player, player.rate > 0,
+              player.timeControlStatus != .paused, let item = player.currentItem,
+              item.status == .readyToPlay, !player.isExternalPlaybackActive,
+              let target = pausedResume.correction(position: item.currentTime().seconds,
+                                                   playing: player.timeControlStatus == .playing) else { return }
+        correctingResume = true
+        report(.pauseCorrection, target: target)
+        // A second Pause while seeking must never be undone by the completion handler.
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] _ in
+            DispatchQueue.main.async {
+                guard let self, let item, self.player?.currentItem === item else { return }
+                self.correctingResume = false
+            }
+        }
+    }
+
     // AVKit sends this only for user navigation. Never undo a skip or scrub.
     func playerViewController(_ playerViewController: AVPlayerViewController,
                               willResumePlaybackAfterUserNavigatedFrom oldTime: CMTime, to targetTime: CMTime) {
+        pausedResume.clear()
         clearPauseRepair()
         pausedPosition = nil
         rewind.userNavigated(at: CACurrentMediaTime())
@@ -776,6 +983,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         underMemoryPressure = true
+        if alternatePlayer != nil {
+            startup?.alternate = nil
+            discardAlternate()
+        }
         deferPauseRepair()
         cancelReserve(.memory)
         player?.currentItem?.preferredForwardBufferDuration = 0
@@ -879,7 +1090,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         forecast.reset()
         stall.reset()
         lastTickTime = nil
-        loadedPercent = nil
+        pausedResume.clear()
+        if rate == nil { pausedResume.arm(at: candidate.plan.target) }
+        displayedRates = PlaybackRates()
+        displayedBufferSeconds = PlaybackInfo.seconds(candidate.ahead)
         stopObserving(primary)
         primary.pause()
         item.externalMetadata = metadata()
@@ -913,7 +1127,6 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         diagnosticsObservers.removeAll()
         metricsTask?.cancel()
         metricsTask = nil
-        loadedObservation = nil
         transportObservation = nil
         statusObservation = nil
         frozenVideoWatchdog?.detach()
@@ -922,6 +1135,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private func monitorSegments(_ item: AVPlayerItem) {
         metricsTask?.cancel()
         lastSegment = nil
+        streamRates = StreamRates()
         health = StreamHealth()
         rewind = StallRewind()
         reserveReason = .tracking
@@ -938,12 +1152,18 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                     let status = (transaction?.response as? HTTPURLResponse)?.statusCode
                     let error = (request.errorEvent?.error as NSError?)?.code
                     self.health.noteSegment(status: status, error: error, at: CACurrentMediaTime())
-                    guard PlaybackDiagnostics.enabled else { continue }
+                    guard self.showStreamRates || PlaybackDiagnostics.enabled else { continue }
                     let timing = SegmentTiming(
                         cached: request.wasReadFromCache || transaction?.resourceFetchType == .localCache,
                         start: transaction?.requestStartDate, end: transaction?.responseEndDate,
                         task: metrics?.taskInterval.duration,
                         resource: request.responseEndTime.timeIntervalSince(request.requestStartTime))
+                    if self.showStreamRates, error == nil, let status, (200...299).contains(status), let transaction,
+                       event.mediaType == .muxed || event.mediaType == .video {
+                        self.streamRates.record(bytes: transaction.countOfResponseBodyBytesReceived,
+                                                duration: event.segmentDuration, milliseconds: timing.milliseconds)
+                    }
+                    guard PlaybackDiagnostics.enabled else { continue }
                     self.lastSegment = SegmentSample(timing: timing, status: status, code: error,
                                                      completedAt: CACurrentMediaTime())
                     if error != nil || (status ?? 0) >= 400 || (timing.milliseconds ?? 0) >= 5000 {
@@ -1054,7 +1274,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
     private func savedPosition() -> Double {
         guard let entry = WatchProgressStore.shared.entry(postId: request.postId, seasonId: request.seasonId, episodeId: request.episodeId),
-              !entry.isFinished, entry.position > 15 else { return 0 }
+              entry.canResume else { return 0 }
         return max(entry.position - 3, 0)
     }
 
@@ -1067,13 +1287,20 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     }
 
     private func recordProgress(force: Bool = false, finished: Bool = false) {
+        let progress = WatchProgressStore.shared
+        defer {
+            if force, let completed = progress.finishPlayback(), completed.isFinished {
+                AchievementTracker.shared.noteFinished(request)
+            }
+        }
         let duration = currentDuration
-        guard duration > 0, !isRecovering, pendingSeek == nil, !isPreviewClip else { return }
+        guard duration > 0, !didEnd, !correctingResume, !isRecovering, pendingSeek == nil, !isPreviewClip else { return }
         let position = finished ? duration : currentPosition
+        if pausedResume.target != nil && position <= 1 { return }
         guard position > 0 else { return }
         lastLocalSave = Date()
 
-        WatchProgressStore.shared.update(.init(
+        let entry = WatchProgressStore.Entry(
             postId: request.postId,
             translatorId: request.translator.id,
             seasonId: request.seasonId,
@@ -1081,18 +1308,16 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             position: position,
             duration: duration,
             updatedAt: Date()
-        ), persistNow: force)
-        // As far as «finished» goes for saved positions: the credits need not run out.
-        if position >= duration * 0.92, !finishNoted {
-            finishNoted = true
-            AchievementTracker.shared.noteFinished(request)
-        }
+        )
+        progress.saveCheckpoint(entry)
         AchievementTracker.shared.noteWatching()
 
         if force || Date().timeIntervalSince(lastRemoteSave) > 60 {
             lastRemoteSave = Date()
             let request = request
+            let previous = remoteSaveTask
             remoteSaveTask = Task {
+                await previous?.value
                 await RezkaClient.shared.saveProgress(
                     postId: request.postId,
                     translatorId: request.translator.id,
@@ -1117,41 +1342,28 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private func playNext() {
         guard let next = nextEpisode() else { return }
         recordProgress(force: true)
+        // The previous item's final tick must not become the next episode's resume point.
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        stream = nil
+        quality = nil
         request.seasonId = next.seasonId
         request.episodeId = next.id
-        player?.pause()
         load(startAt: nil)
     }
 
     // MARK: Metadata & errors
 
-    private var episodeLabel: String? {
-        guard let seasonId = request.seasonId, let episodeId = request.episodeId else { return nil }
-        let season = request.seasons.first { $0.id == seasonId }
-        let episode = season?.episodes.first { $0.id == episodeId }
-        return [season?.title ?? String(localized: "Сезон \(seasonId)"), episode?.title ?? String(localized: "Серия \(episodeId)"), request.translator.name].joined(separator: " · ")
+    private var playbackSubtitle: AVMetadataItem? {
+        guard let line = PlaybackInfo.line(season: request.seasonId, episode: request.episodeId,
+                                           seconds: displayedBufferSeconds, rates: displayedRates) else { return nil }
+        return metadataItem(.iTunesMetadataTrackSubTitle, line as NSString)
     }
 
     private func metadata() -> [AVMetadataItem] {
         var items = [metadataItem(.commonIdentifierTitle, request.title as NSString)]
-        items.append(metadataItem(.iTunesMetadataTrackSubTitle, subtitleLine as NSString))
+        if let subtitle = playbackSubtitle { items.append(subtitle) }
         return items
-    }
-
-    /// The episode and dub, then how much has loaded until all of it has.
-    private var subtitleLine: String {
-        [episodeLabel ?? request.translator.name, loadedLine].compactMap { $0 }.joined(separator: " · ")
-    }
-
-    private var loadedLine: String? {
-        guard let loadedPercent, loadedPercent < 100 else { return nil }
-        let share = (Double(loadedPercent) / 100).formatted(.percent)
-        if request.episodeId != nil { return String(localized: "Серия загружена на \(share)") }
-        return switch request.kind {
-        case .cartoon: String(localized: "Мультфильм загружен на \(share)")
-        case .anime: String(localized: "Аниме загружено на \(share)")
-        default: String(localized: "Фильм загружен на \(share)")
-        }
     }
 
     private func metadataItem(_ identifier: AVMetadataIdentifier, _ value: NSCopying & NSObjectProtocol) -> AVMetadataItem {
@@ -1183,7 +1395,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         guard !isTornDown else { return }
         report(.close)
         isTornDown = true
+        cancelStartup()
         recordProgress(force: true)
+        // Hide finished movies immediately, even if the site's history is slow or offline.
+        NotificationCenter.default.post(name: .localProgressChanged, object: nil)
         // Once the final position reaches the site, let "continue watching" refresh.
         let save = remoteSaveTask
         Task {

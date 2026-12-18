@@ -15,7 +15,17 @@ final class WatchProgressStore {
         var updatedAt: Date
 
         var fraction: Double { duration > 0 ? min(position / duration, 1) : 0 }
+        // Menu decisions only. The live player always uses its own playhead, even in credits.
         var isFinished: Bool { duration > 0 && position >= duration * 0.92 }
+        var canResume: Bool { duration > 0 && position > 15 && !isFinished }
+        var hideFromContinue: Bool { seasonId == nil && episodeId == nil && isFinished }
+
+        func episodeForMenu(in episodes: [Episode]) -> (episode: Episode, entry: Entry?)? {
+            guard let index = episodes.firstIndex(where: { $0.seasonId == seasonId && $0.id == episodeId })
+            else { return nil }
+            if isFinished, index + 1 < episodes.count { return (episodes[index + 1], nil) }
+            return (episodes[index], canResume ? self : nil)
+        }
     }
 
     static let shared = WatchProgressStore()
@@ -24,10 +34,14 @@ final class WatchProgressStore {
     private static let limit = 600
 
     private var entries: [String: Entry]
+    // Keep crash recovery current without changing the selected menu button under AVKit.
+    @ObservationIgnored private var checkpoint: Entry?
+    private let defaults: UserDefaults
     private var lastPersist = Date.distantPast
 
-    private init() {
-        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.storageKey),
            let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {
             entries = decoded
         } else {
@@ -49,11 +63,18 @@ final class WatchProgressStore {
         entries.values.filter(\.isFinished)
     }
 
-    func update(_ entry: Entry, persistNow: Bool = false) {
+    func saveCheckpoint(_ entry: Entry) {
+        checkpoint = entry
+        if Date().timeIntervalSince(lastPersist) > 10 { persist() }
+    }
+
+    /// Publish once when leaving the item, including when the last AVPlayer time was invalid.
+    func finishPlayback() -> Entry? {
+        guard let entry = checkpoint else { return nil }
+        checkpoint = nil
         entries[Self.key(entry.postId, entry.seasonId, entry.episodeId)] = entry
-        if persistNow || Date().timeIntervalSince(lastPersist) > 10 {
-            persist()
-        }
+        persist()
+        return entry
     }
 
     /// Forgets every saved position of a title (e.g. after removing it from "continue watching").
@@ -68,45 +89,16 @@ final class WatchProgressStore {
             let keep = entries.sorted { $0.value.updatedAt > $1.value.updatedAt }.prefix(Self.limit)
             entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
-        if let data = try? JSONEncoder().encode(entries) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        var snapshot = entries
+        if let checkpoint {
+            snapshot[Self.key(checkpoint.postId, checkpoint.seasonId, checkpoint.episodeId)] = checkpoint
+        }
+        if let data = try? JSONEncoder().encode(snapshot) {
+            defaults.set(data, forKey: Self.storageKey)
         }
     }
 
     private static func key(_ postId: String, _ seasonId: String?, _ episodeId: String?) -> String {
         "\(postId)|\(seasonId ?? "-")|\(episodeId ?? "-")"
-    }
-}
-
-enum QualityPreference {
-    static let options = ["Лучшее", "1080p Ultra", "1080p", "720p", "480p", "360p"]
-    private static let key = "preferredQuality"
-
-    static var current: String {
-        get { UserDefaults.standard.string(forKey: key) ?? options[0] }
-        set { UserDefaults.standard.set(newValue, forKey: key) }
-    }
-
-    /// Picks the preferred quality if present, otherwise the best one not above it.
-    /// Without Premium, premium qualities are only used when chosen explicitly: they are teasers.
-    static func pick(from qualities: [StreamQuality], allowPremium: Bool) -> StreamQuality? {
-        let sorted = qualities.sorted { $0.rank > $1.rank }
-        let preferred = current
-        if let exact = sorted.first(where: { $0.label.caseInsensitiveCompare(preferred) == .orderedSame }) { return exact }
-        let free = allowPremium ? sorted : sorted.filter { !$0.isPremium }
-        let pool = free.isEmpty ? sorted : free
-        if preferred == options[0] { return pool.first }
-        let target = StreamQuality(label: preferred, url: Mirror.fallback, fallbackURL: nil).rank
-        return pool.first { $0.rank <= target } ?? pool.last
-    }
-}
-
-enum SubtitlePreference {
-    private static let key = "preferredSubtitle"
-
-    /// Label of the last chosen subtitle track, or nil when subtitles are off.
-    static var current: String? {
-        get { UserDefaults.standard.string(forKey: key) }
-        set { UserDefaults.standard.set(newValue, forKey: key) }
     }
 }

@@ -10,6 +10,8 @@ struct SettingsView: View {
     @AppStorage(StreamFormat.preferenceKey) private var streamFormat = StreamFormat.defaultFormat
     @AppStorage(FrozenVideoRecovery.key) private var recoversFrozenVideo = true
     @AppStorage("proactiveHLS") private var proactiveHLS = true
+    @AppStorage("fastStartup") private var fastStartup = true
+    @AppStorage("showStreamRates") private var showStreamRates = true
     @AppStorage("fixedPlayerBuffer") private var fixedBuffer = false
     @AppStorage(PlaybackDiagnostics.key) private var diagnosticLogging = false
     @State private var cleared: Bool?
@@ -67,6 +69,7 @@ struct SettingsView: View {
                 }
                 Toggle("Ограничить запрос буфера HLS до 25 с", isOn: $fixedBuffer)
                     .disabled(streamFormat != .hls)
+                Toggle("Показывать битрейт и скорость загрузки", isOn: $showStreamRates)
                 Picker("Качество по умолчанию", selection: $quality) {
                     // «Лучшее» is kept as is in settings, so only its label is translated.
                     ForEach(QualityPreference.options, id: \.self) { Text($0 == "Лучшее" ? String(localized: "Лучшее") : $0).tag($0) }
@@ -75,13 +78,14 @@ struct SettingsView: View {
             }
 
             Section {
+                Toggle("Пробовать второй источник при долгом запуске", isOn: $fastStartup)
                 Toggle("Восстанавливать зависшее видео", isOn: $recoversFrozenVideo)
                 Toggle("Готовить резервный поток HLS", isOn: $proactiveHLS)
                     .disabled(!recoversFrozenVideo || streamFormat != .hls)
             } header: {
                 Text("Экспериментальные функции плеера")
             } footer: {
-                Text("При нехватке данных резервный поток загружает дополнительные фрагменты видео. Для него нужны HLS и автовосстановление.")
+                Text("Если видео не готово за 4 секунды, плеер может открыть второй адрес. Это увеличивает расход трафика. Для резерва во время просмотра нужны HLS и автовосстановление.")
             }
 
             Section("Диагностика плеера") {

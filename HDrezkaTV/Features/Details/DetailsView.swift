@@ -3,6 +3,7 @@ import SwiftUI
 struct DetailsView: View {
     let item: MediaItem
 
+    @Environment(\.dismiss) private var dismiss
     @State private var model: DetailsModel
     @Environment(WatchProgressStore.self) private var progress
     @Environment(AuthSession.self) private var auth
@@ -25,6 +26,7 @@ struct DetailsView: View {
             switch model.state {
             case .loading:
                 ProgressView()
+                    .focusable()
             case let .failed(error):
                 ErrorStateView(error: error) { await model.load() }
             case let .loaded(details):
@@ -35,9 +37,10 @@ struct DetailsView: View {
         // A background never affects layout; inside the ZStack the aspect-fill poster made the
         // screen ~2900pt tall and pushed the top of the scroll view off screen.
         .background { backdrop }
+        // Consume Menu in the destination, including while the first buttons are loading.
+        .onExitCommand { dismiss() }
         .task { await model.loadIfNeeded() }
-        // While the page loads there is nothing focusable here, so focus stays on the previous
-        // screen; pull it onto the play button once that button exists.
+        // Move focus from the loading state to Play once the button exists.
         .onChange(of: isPlayReady) { _, ready in
             guard ready, !didFocusPlay else { return }
             didFocusPlay = true
@@ -325,7 +328,7 @@ struct DetailsView: View {
                 }
             } else {
                 let entry = progress.entry(postId: details.postId, seasonId: nil, episodeId: nil)
-                if let entry, !entry.isFinished, entry.position > 30 {
+                if let entry, entry.canResume {
                     Button {
                         model.play()
                     } label: {

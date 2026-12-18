@@ -547,16 +547,6 @@
         }
       }
     },
-    "Аниме загружено на %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Anime %@ loaded"
-          }
-        }
-      }
-    },
     "Анонсы": {
       "localizations": {
         "en": {
@@ -889,16 +879,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Visa"
-          }
-        }
-      }
-    },
-    "Включается сама после конца серии или из меню плеера.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Starts by itself when an episode ends, or from the player's menu."
           }
         }
       }
@@ -2265,16 +2245,6 @@
         }
       }
     },
-    "При нехватке данных резервный поток загружает дополнительные фрагменты видео. Для него нужны HLS и автовосстановление.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "When the buffer runs low, the backup stream downloads additional video segments. Requires HLS and playback recovery."
-          }
-        }
-      }
-    },
     "Диагностика плеера": {
       "localizations": {
         "en": {
@@ -2641,16 +2611,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Cartoon"
-          }
-        }
-      }
-    },
-    "Мультфильм загружен на %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cartoon %@ loaded"
           }
         }
       }
@@ -3633,16 +3593,6 @@
         }
       }
     },
-    "Под названием видно, насколько фильм или серия загрузились для быстрой перемотки.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "The line under the title shows how much of the movie or episode has loaded for quick seeking."
-          }
-        }
-      }
-    },
     "Под эти фильтры ничего не нашлось. Попробуйте расширить годы или выбрать другие жанры.": {
       "localizations": {
         "en": {
@@ -4487,16 +4437,6 @@
         }
       }
     },
-    "Серия загружена на %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Episode %@ loaded"
-          }
-        }
-      }
-    },
     "Сессия перенесётся на новое зеркало.": {
       "localizations": {
         "en": {
@@ -5163,16 +5103,6 @@
         }
       }
     },
-    "Фильм загружен на %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Movie %@ loaded"
-          }
-        }
-      }
-    },
     "Фильмов": {
       "localizations": {
         "en": {
@@ -5751,6 +5681,116 @@
           "stringUnit": {
             "state": "translated",
             "value": "movies watched"
+          }
+        }
+      }
+    },
+    "Автопереход можно отключить на одну серию. При следующем запуске он снова включён.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn off autoplay for one episode. It resets the next time you start an episode."
+          }
+        }
+      }
+    },
+    "Под названием видны запас видео в секундах, битрейт потока и скорость загрузки.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See buffer time, stream bitrate and download speed below the title."
+          }
+        }
+      }
+    },
+    "Буфер %lld с": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buffer %lld s"
+          }
+        }
+      }
+    },
+    "Автопереход к следующей серии": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autoplay Next Episode"
+          }
+        }
+      }
+    },
+    "Включён": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On"
+          }
+        }
+      }
+    },
+    "Выключен": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Off"
+          }
+        }
+      }
+    },
+    "Поток %@ Мбит/с": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stream %@ Mbps"
+          }
+        }
+      }
+    },
+    "Загрузка %@ Мбит/с": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download %@ Mbps"
+          }
+        }
+      }
+    },
+    "Показывать битрейт и скорость загрузки": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show bitrate and download speed"
+          }
+        }
+      }
+    },
+    "Пробовать второй источник при долгом запуске": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try a second source on slow starts"
+          }
+        }
+      }
+    },
+    "Если видео не готово за 4 секунды, плеер может открыть второй адрес. Это увеличивает расход трафика. Для резерва во время просмотра нужны HLS и автовосстановление.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If a video takes longer than 4 seconds to load, the player can open a second source. This uses extra data. Standby during playback requires HLS and recovery."
           }
         }
       }

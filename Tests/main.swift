@@ -209,3 +209,170 @@ for state in [PausedRecovery.Candidate.preparing, .failed, .ready] {
     }
 }
 print("Paused HLS failure, readiness, timeout, Play/Pause races and scrubbing OK")
+
+// Only the uninterrupted range ahead contributes to the transport subtitle.
+func buffered(_ position: Double, _ ranges: [(Double, Double)]) -> Int? {
+    PlaybackInfo.seconds(PlaybackSample.bufferAhead(position, ranges: ranges))
+}
+let fragments: [(Double, Double)] = [(0, 14), (130, 155), (20, 83), (83, 120.98)]
+precondition(buffered(42, fragments) == 78)
+precondition(buffered(43, fragments) == 77)
+precondition(buffered(43, fragments + [(120.98, 125)]) == 82)
+precondition(buffered(127, fragments) == 0)
+precondition(buffered(140, fragments) == 15)
+precondition(PlaybackInfo.seconds(0.99) == 0)
+precondition(PlaybackInfo.seconds(.nan) == nil && PlaybackInfo.seconds(.infinity) == nil)
+precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: nil) == nil)
+precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: 78) == "Буфер 78 с")
+precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: 78) == "Сезон 1 · Серия 5 · Буфер 78 с")
+precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: nil) == "Сезон 1 · Серия 5")
+precondition(PlaybackInfo.line(season: "2", episode: "10", seconds: 0) == "Сезон 2 · Серия 10 · Буфер 0 с")
+print("Movie and series subtitles, advancing playback, pause refill, discontinuity and seek OK")
+
+// A paused replacement can jump to zero at Play. Only correct the first unintended jump.
+var resumeGuard = PausedResume()
+precondition(resumeGuard.correction(position: 0, playing: true) == nil)
+resumeGuard.arm(at: 5700.25)
+precondition(resumeGuard.correction(position: 5700.250003, playing: false) == nil)
+precondition(resumeGuard.correction(position: 0, playing: false) == 5700.25)
+precondition(resumeGuard.correction(position: 0, playing: true) == nil)
+resumeGuard.arm(at: 5700.25)
+resumeGuard.clear() // user seeks to the start
+precondition(resumeGuard.correction(position: 0, playing: true) == nil)
+resumeGuard.arm(at: 5700.25)
+precondition(resumeGuard.correction(position: 5700.30, playing: true) == nil)
+precondition(resumeGuard.correction(position: 0, playing: true) == nil)
+resumeGuard.arm(at: 5700.25)
+precondition(resumeGuard.correction(position: 5680, playing: false) == nil)
+precondition(resumeGuard.target == nil)
+print("Paused replacement, zero jump, intentional seek and normal resume OK")
+
+func progressAt(_ position: Double, episode: Bool = false) -> WatchProgressStore.Entry {
+    .init(postId: "42", translatorId: "1", seasonId: episode ? "1" : nil, episodeId: episode ? "5" : nil,
+          position: position, duration: 6000, updatedAt: Date())
+}
+precondition(!progressAt(5519).hideFromContinue && progressAt(5519).canResume)
+precondition(progressAt(5520).hideFromContinue && !progressAt(5520).canResume)
+precondition(!progressAt(5700.25).canResume && progressAt(5700.25).isFinished)
+precondition(progressAt(6000).hideFromContinue && !progressAt(6000).canResume)
+precondition(!progressAt(6000, episode: true).hideFromContinue && progressAt(6000, episode: true).isFinished)
+precondition(!progressAt(5999, episode: true).canResume && !progressAt(5999, episode: true).hideFromContinue)
+precondition(!progressAt(0).canResume && !progressAt(0).hideFromContinue)
+let episode5 = Episode(id: "5", seasonId: "1", title: "5")
+let episode6 = Episode(id: "6", seasonId: "1", title: "6")
+let newSeason = Episode(id: "1", seasonId: "2", title: "1")
+let episodesForMenu = [episode5, episode6]
+let beforeCredits = progressAt(5519, episode: true).episodeForMenu(in: episodesForMenu)
+precondition(beforeCredits?.episode == episode5 && beforeCredits?.entry?.position == 5519)
+let onCredits = progressAt(5520, episode: true).episodeForMenu(in: episodesForMenu)
+precondition(onCredits?.episode == episode6 && onCredits?.entry == nil)
+let lastProgress = progressAt(5700.25, episode: true)
+precondition(lastProgress.episodeForMenu(in: [episode5, newSeason])?.episode == newSeason)
+precondition(lastProgress.episodeForMenu(in: [episode5])?.entry == nil)
+precondition(lastProgress.episodeForMenu(in: []) == nil)
+var scrubbedBack = lastProgress
+scrubbedBack.position = 5200
+precondition(scrubbedBack.episodeForMenu(in: episodesForMenu)?.episode == episode5)
+print("92% cutoff on exit, rewind, next episode, season boundary and final episode OK")
+
+var rates = StreamRates()
+func measuredRates() -> PlaybackRates {
+    rates.display(video: -1, audio: -1, indicated: 0, observed: -1, bytes: -1, mediaDuration: 0)
+}
+precondition(measuredRates() == PlaybackRates())
+rates.record(bytes: 4_000_000, duration: 4, milliseconds: nil)
+rates.record(bytes: -1, duration: 4, milliseconds: 200)
+precondition(measuredRates() == PlaybackRates())
+rates.record(bytes: 4_000_000, duration: 4, milliseconds: 200)
+precondition(measuredRates() == PlaybackRates(stream: "8", download: "160"))
+for _ in 1...3 { rates.record(bytes: 2_000_000, duration: 4, milliseconds: 400) }
+precondition(measuredRates() == PlaybackRates(stream: "4", download: "40"))
+let mp4Rates = StreamRates().display(video: 7_800_000, audio: 200_000, indicated: 0,
+                                      observed: 40_000_000, bytes: 0, mediaDuration: 0)
+precondition(mp4Rates == PlaybackRates(stream: "8", download: "40"))
+precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: 60, rates: mp4Rates) ==
+             "Буфер 60 с · Поток 8 Мбит/с · Загрузка 40 Мбит/с")
+precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: nil, rates: mp4Rates) == nil)
+print("HLS rates, cache exclusion, rolling window, AVPlayer fallback and labels OK")
+
+var episodePlayback = EpisodePlayback()
+precondition(episodePlayback.endAction(hasNext: true) == .advance)
+precondition(episodePlayback.endAction(hasNext: false) == .returnToPage)
+episodePlayback.autoplayNext = false
+precondition(episodePlayback.endAction(hasNext: true) == .returnToPage)
+precondition(episodePlayback.endAction(hasNext: false) == .returnToPage)
+precondition(EpisodePlayback().autoplayNext)
+episodePlayback.autoplayNext = true
+precondition(episodePlayback.endAction(hasNext: true) == .advance)
+print("Per-episode autoplay, return to source page and default reset OK")
+
+MainActor.assumeIsolated {
+    let suite = "PlayerProgressTests." + UUID().uuidString
+    let prefs = UserDefaults(suiteName: suite)!
+    defer { prefs.removePersistentDomain(forName: suite) }
+    let store = WatchProgressStore(defaults: prefs)
+    store.saveCheckpoint(progressAt(5200, episode: true))
+    _ = store.finishPlayback()
+    store.saveCheckpoint(progressAt(5700.25, episode: true))
+    store.persist()
+    precondition(store.last(postId: "42")?.position == 5200)
+    precondition(WatchProgressStore(defaults: prefs).last(postId: "42")?.position == 5700.25)
+    store.saveCheckpoint(progressAt(5100, episode: true))
+    precondition(store.finishPlayback()?.canResume == true)
+    precondition(store.last(postId: "42")?.episodeForMenu(in: episodesForMenu)?.episode == episode5)
+    store.saveCheckpoint(progressAt(5520, episode: true))
+    precondition(store.last(postId: "42")?.episodeForMenu(in: episodesForMenu)?.episode == episode5)
+    _ = store.finishPlayback()
+    precondition(store.last(postId: "42")?.episodeForMenu(in: episodesForMenu)?.episode == episode6)
+    precondition(store.finishPlayback() == nil)
+    print("Menu progress published on exit only, persistent recovery and replay OK")
+}
+
+// Cold starts. Only one background player and no duplicate opens on the fast path.
+var fastStart = StartupRace(order: [0, 1, 2, 3], now: 10)
+precondition(fastStart.advance(at: 11, main: .ready, other: nil, canRace: true) == .accept)
+precondition(fastStart.alternate == nil)
+var slow = StartupRace(order: [0, 1, 2, 3], now: 0)
+precondition(slow.advance(at: 3.999, main: .pending, other: nil, canRace: true) == .wait)
+precondition(slow.advance(at: 4, main: .pending, other: nil, canRace: true) == .parallel(1))
+precondition(slow.advance(at: 4.001, main: .pending, other: .pending, canRace: true) == .wait)
+var primaryWins = slow
+var secondWins = slow
+precondition(primaryWins.advance(at: 5, main: .ready, other: .pending, canRace: true) == .accept)
+precondition(secondWins.advance(at: 5, main: .pending, other: .ready, canRace: true) == .promote)
+precondition(slow.advance(at: 7.999, main: .pending, other: .pending, canRace: true) == .wait)
+precondition(slow.advance(at: 8, main: .pending, other: .pending, canRace: true) == .replace(2))
+precondition(slow.primary == 2 && slow.alternate == 1)
+var mp4Wins = slow
+precondition(mp4Wins.advance(at: 9, main: .ready, other: .pending, canRace: true) == .accept)
+precondition(slow.advance(at: 16, main: .pending, other: .pending, canRace: true) == .replace(3))
+// The second HLS can still win after both direct file attempts.
+precondition(slow.primary == 3 && slow.alternate == 1)
+precondition(slow.advance(at: 24.16, main: .failed, other: .ready, canRace: true) == .promote)
+precondition(slow.advance(at: 32, main: .pending, other: .pending, canRace: true) == .exhausted)
+var hardFailure = StartupRace(order: [0,1], now: 0)
+precondition(hardFailure.advance(at: 0.1, main: .failed, other: nil, canRace: true) == .replace(1))
+precondition(hardFailure.advance(at: 0.2, main: .failed, other: nil, canRace: true) == .exhausted)
+var backupFailure = StartupRace(order: [0,1,2], now: 0)
+precondition(backupFailure.advance(at: 4, main: .pending, other: nil, canRace: false) == .wait)
+precondition(backupFailure.advance(at: 4, main: .pending, other: nil, canRace: true) == .parallel(1))
+precondition(backupFailure.advance(at: 5, main: .pending, other: .failed, canRace: true) == .discardAlternate)
+precondition(backupFailure.advance(at: 5, main: .pending, other: nil, canRace: true) == .parallel(2))
+precondition(backupFailure.advance(at: 6, main: .failed, other: .pending, canRace: true) == .wait)
+precondition(backupFailure.advance(at: 7, main: .failed, other: .ready, canRace: true) == .promote)
+var singleSource = StartupRace(order: [0], now: 0)
+precondition(singleSource.advance(at: 4, main: .pending, other: nil, canRace: true) == .wait)
+precondition(singleSource.advance(at: 32, main: .pending, other: nil, canRace: true) == .exhausted)
+let sourceList = "[1080p]https://a.example/clip.mp4 or https://b.example/clip.mp4"
+let hls = StreamDecoder.qualities(from: sourceList, format: .hls)[0]
+let mp4 = StreamDecoder.qualities(from: sourceList, format: .mp4)[0]
+var hosts = StartupHosts()
+precondition(hosts.order(hls.sources, at: 0) == [0,1,2,3])
+hosts.note(hls.sources[0], slow: true, at: 10)
+precondition(hosts.order(hls.sources, at: 11) == [1,0,3,2])
+precondition(hosts.order(mp4.sources, at: 609) == [1,0])
+precondition(hosts.order(hls.sources, at: 610) == [0,1,2,3])
+hosts.note(hls.sources[0], slow: true, at: 611)
+hosts.note(hls.sources[0], slow: false, at: 612)
+precondition(hosts.order(hls.sources, at: 613) == [0,1,2,3])
+print("Slow start trace, MP4 fallback, hard failure, timeout and host priority OK")

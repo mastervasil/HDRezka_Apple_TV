@@ -385,7 +385,7 @@ private struct RouletteResult: View {
                 }
             } else {
                 let entry = progress.entry(postId: details.postId, seasonId: nil, episodeId: nil)
-                let resumes = entry.map { !$0.isFinished && $0.position > 30 } ?? false
+                let resumes = entry?.canResume == true
                 Button {
                     model.play(from: resumes ? nil : 0)
                 } label: {

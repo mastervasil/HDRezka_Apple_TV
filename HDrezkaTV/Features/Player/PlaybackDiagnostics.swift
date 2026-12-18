@@ -40,7 +40,8 @@ struct PlaybackSample: Encodable {
     enum Event: String, Encodable {
         case reserveStart, reserveReady, reserveCancelled, handoff, handoffResult
         case segmentWarning, metricsEnded, rewindCorrection
-        case pausePrepare, pausePrepared, pauseDeferred, pauseCancelled, pauseResume, pauseReload
+        case pausePrepare, pausePrepared, pauseDeferred, pauseCancelled, pauseResume, pauseReload, pauseCorrection
+        case startupParallel, startupAlternateReady, startupAlternateFailed, startupFallback, startupExhausted
         case open, ready, transport, seek, stalled, errorLog, failed, failedToEnd
         case heartbeat, frozen, blocked, retry, limit, end, close, streamError
     }
@@ -52,6 +53,8 @@ struct PlaybackSample: Encodable {
     var wait: Wait?
     var hls = false
     var source = 0
+    var startupSeconds: Double?
+    var alternateSource: Int?
     var qualityRank = 0
     var seconds = 0.0
     var ahead = 0.0

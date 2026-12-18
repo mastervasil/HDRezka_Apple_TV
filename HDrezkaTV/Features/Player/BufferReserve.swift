@@ -294,3 +294,25 @@ final class StreamReserve {
     }
 }
 #endif
+
+/// After replacing a failed HLS player on pause, AVKit can jump to zero
+/// just before Play. Protect only that first resume. Explicit scrubbing wins.
+struct PausedResume {
+    private(set) var target: Double?
+
+    mutating func arm(at position: Double) {
+        target = position.isFinite && position > 15 ? position : nil
+    }
+
+    mutating func clear() { target = nil }
+
+    mutating func correction(position: Double, playing: Bool) -> Double? {
+        guard let target, position.isFinite else { return nil }
+        if (0...1).contains(position) {
+            clear()
+            return target
+        }
+        if playing || abs(position - target) > 0.5 { clear() }
+        return nil
+    }
+}

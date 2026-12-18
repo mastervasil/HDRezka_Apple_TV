@@ -532,6 +532,7 @@ final class RezkaClient {
 }
 
 extension Notification.Name {
+    static let localProgressChanged = Notification.Name("localProgressChanged")
     /// Posted when playback progress may have changed the site's "continue watching" list.
     static let watchHistoryChanged = Notification.Name("watchHistoryChanged")
     /// Posted when bookmarks were changed outside the bookmarks screen, e.g. on a details page.

@@ -89,7 +89,7 @@ final class HomeModel {
         guard load == generation, !Task.isCancelled else { return }
         switch result {
         case let .success(items):
-            loaded[title] = items
+            loaded[title] = title == Self.continueTitle ? visibleContinue(items) : items
             shelves = ([Self.continueTitle] + Self.sources.map(\.0)).compactMap { title in
                 loaded[title].flatMap { $0.isEmpty ? nil : Shelf(title: title, items: $0) }
             }
@@ -100,10 +100,24 @@ final class HomeModel {
         }
     }
 
+    // Keep the site's history intact. Only hide locally completed movies on this Apple TV.
+    private func visibleContinue(_ items: [MediaItem]) -> [MediaItem] {
+        items.filter { item in
+            guard let id = RezkaParser.idFromPath(item.path) else { return true }
+            return WatchProgressStore.shared.entry(postId: id, seasonId: nil, episodeId: nil)?.hideFromContinue != true
+        }
+    }
+
+    func reconcileContinue() {
+        guard let items = loaded[Self.continueTitle] else { return }
+        let visible = visibleContinue(items)
+        if visible != items { setContinue(visible) }
+    }
+
     /// Re-reads only "continue watching", e.g. after the player closed.
     func refreshContinue() async {
         guard !shelves.isEmpty, let items = try? await RezkaClient.shared.continueWatching() else { return }
-        setContinue(items)
+        setContinue(visibleContinue(items))
     }
 
     func removeFromContinue(_ item: MediaItem) async {
@@ -123,6 +137,7 @@ final class HomeModel {
     }
 
     private func setContinue(_ items: [MediaItem]) {
+        loaded[Self.continueTitle] = items
         shelves.removeAll(where: \.isContinue)
         if !items.isEmpty {
             shelves.insert(Shelf(title: Self.continueTitle, items: items), at: 0)
@@ -161,7 +176,11 @@ struct HomeView: View {
                 KidModeEmptyView()
             }
         }
+        .onAppear { model.reconcileContinue() }
         .task { await model.loadIfNeeded() }
+        .onReceive(NotificationCenter.default.publisher(for: .localProgressChanged)) { _ in
+            model.reconcileContinue()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .watchHistoryChanged)) { _ in
             Task { await model.refreshContinue() }
         }

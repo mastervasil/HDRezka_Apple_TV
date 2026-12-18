@@ -343,13 +343,7 @@ final class DetailsModel {
         guard let details else { return nil }
         let all = seasons.flatMap(\.episodes)
         guard let first = all.first else { return nil }
-        guard let last = progress.last(postId: details.postId),
-              let index = all.firstIndex(where: { $0.seasonId == last.seasonId && $0.id == last.episodeId })
-        else { return (first, nil) }
-        if last.isFinished, index + 1 < all.count {
-            return (all[index + 1], nil)
-        }
-        return (all[index], last)
+        return progress.last(postId: details.postId)?.episodeForMenu(in: all) ?? (first, nil)
     }
 
     /// What the title is, for kid mode when the card did not say.
