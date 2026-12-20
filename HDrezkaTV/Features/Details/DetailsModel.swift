@@ -355,7 +355,7 @@ final class DetailsModel {
         details.map { ParentalControl.shared.allows($0, kind: kind) } ?? true
     }
 
-    func play(episode: Episode? = nil, from position: Double? = nil) {
+    func play(episode: Episode? = nil, fromStart: Bool = false) {
         guard let details, let translator else { return }
         guard isAllowed else {
             actionError = String(localized: "Этот тайтл недоступен в детском режиме.")
@@ -366,6 +366,10 @@ final class DetailsModel {
             actionError = String(localized: "Это видео недоступно в вашем регионе.")
             return
         }
+        // The button may predate the last AVKit dismissal. Resolve at tap time.
+        let position = WatchProgressStore.shared.resumePosition(
+            postId: details.postId, seasonId: episode?.seasonId, episodeId: episode?.id, fromStart: fromStart
+        )
         PlayerPresenter.present(PlaybackRequest(
             postId: details.postId,
             title: details.title,

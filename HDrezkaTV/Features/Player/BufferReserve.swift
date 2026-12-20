@@ -74,6 +74,7 @@ struct StallRewind {
 }
 
 enum ReserveReason: String, Encodable {
+    case draining
     case inactive, notReady, recovering, seeking, preview, nearEnd, notPlaying
     case external, memory, disabled, notHLS, unavailable, limit, invalid
     case tracking, plenty, tooLate, confirming, cooldown, full
@@ -90,7 +91,7 @@ struct BufferForecast {
 
         func stillNeeded(position: Double, ahead: Double, speed: Double) -> Bool {
             position.isFinite && ahead.isFinite && abs(speed - rate) < 0.01 &&
-            position + ahead <= edge + 0.35 && position <= target + 0.25 &&
+            position + ahead <= edge + 2 * rate && position <= target + 0.25 &&
             position + ahead >= edge - 0.35
         }
 
@@ -99,6 +100,20 @@ struct BufferForecast {
             abs(candidate - target) <= 0.09 && position >= target - 0.035 &&
             abs(candidate - position) <= 0.25 && candidate + buffered >= edge + 2 * rate
         }
+    }
+
+    // A drifting edge is expected on a congested connection. Compare the
+    // candidate with the *current* frontier, not the one at preparation time.
+    mutating func drainingPlan(now: Double, position: Double, ahead: Double,
+                               speed: Double, duration: Double) -> Plan? {
+        guard (0.5...2).contains(speed), (6...40).contains(ahead / speed),
+              duration > position + ahead + 3 * speed else { return nil }
+        attempts.removeAll { now - $0 >= 120 }
+        guard attempts.count < 3, now - (attempts.last ?? -.infinity) >= 15 else { return nil }
+        attempts.append(now)
+        reset()
+        reason = .draining
+        return Plan(edge: position + ahead, target: position + min(10 * speed, ahead - 3 * speed), rate: speed)
     }
 
     private var anchor: (edge: Double, position: Double, at: Double)?
@@ -207,6 +222,7 @@ final class StreamReserve {
     let item: AVPlayerItem
     let source: Int
     let started: Double
+    let moving: Bool
     private var observation: NSKeyValueObservation?
     private var seeking = false
     private(set) var prepared = false
@@ -216,12 +232,13 @@ final class StreamReserve {
     private weak var primary: AVPlayer?
     private var boundary: Any?
 
-    init(plan: BufferForecast.Plan, url: URL, source: Int, started: Double) {
+    init(plan: BufferForecast.Plan, url: URL, source: Int, started: Double, moving: Bool = false) {
+        self.moving = moving
         self.plan = plan
         self.source = source
         self.started = started
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 16 * plan.rate
+        item.preferredForwardBufferDuration = (moving ? 45 : 16) * plan.rate
         self.item = item
         player = AVPlayer()
         player.isMuted = true

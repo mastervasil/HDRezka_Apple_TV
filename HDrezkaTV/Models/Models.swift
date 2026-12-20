@@ -323,9 +323,17 @@ struct StreamQuality: Identifiable, Hashable {
     var id: String { label }
 
     /// Higher is better; used to pick the default quality.
-    var rank: Int {
-        let digits = Int(label.prefix { $0.isNumber }) ?? 0
-        return digits * 10 + (label.localizedCaseInsensitiveContains("ultra") ? 5 : 0)
+    var rank: Int { Self.rank(for: label) }
+
+    static func rank(for label: String) -> Int {
+        // These are menu tiers, not measurements of the encoded frame.
+        let normalized = label.lowercased().filter { !$0.isWhitespace }
+            .replacingOccurrences(of: "к", with: "k")
+        let height: Int
+        if normalized.hasPrefix("4k") { height = 2160 }
+        else if normalized.hasPrefix("2k") { height = 1440 }
+        else { height = Int(normalized.prefix { $0.isNumber }) ?? 0 }
+        return height * 10 + (normalized.contains("ultra") ? 5 : 0)
     }
 }
 

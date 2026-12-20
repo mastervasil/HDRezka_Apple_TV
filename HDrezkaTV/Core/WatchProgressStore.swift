@@ -36,6 +36,15 @@ final class WatchProgressStore {
     private var entries: [String: Entry]
     // Keep crash recovery current without changing the selected menu button under AVKit.
     @ObservationIgnored private var checkpoint: Entry?
+    @ObservationIgnored private var activeSession: UUID?
+
+    // A late callback from the previous controller must not publish or overwrite
+    // the next player's position, even for two consecutive opens of the same film.
+    func beginPlayback(_ session: UUID) {
+        guard session != activeSession else { return }
+        _ = finishPlayback(session: activeSession)
+        activeSession = session
+    }
     private let defaults: UserDefaults
     private var lastPersist = Date.distantPast
 
@@ -63,14 +72,37 @@ final class WatchProgressStore {
         entries.values.filter(\.isFinished)
     }
 
-    func saveCheckpoint(_ entry: Entry) {
+    private func playbackEntry(postId: String, seasonId: String?, episodeId: String?) -> Entry? {
+        if let checkpoint, checkpoint.postId == postId, checkpoint.seasonId == seasonId,
+           checkpoint.episodeId == episodeId { return checkpoint }
+        return entry(postId: postId, seasonId: seasonId, episodeId: episodeId)
+    }
+
+    func resumePosition(postId: String, seasonId: String?, episodeId: String?, fromStart: Bool = false) -> Double? {
+        if fromStart { return 0 }
+        guard let saved = playbackEntry(postId: postId, seasonId: seasonId, episodeId: episodeId),
+              saved.canResume else { return nil }
+        return saved.position - 3
+    }
+
+    @discardableResult
+    func saveCheckpoint(_ entry: Entry, allowRestart: Bool = false, session: UUID? = nil) -> Bool {
+        guard session == activeSession else { return false }
+        // A short open or a transient zero during an AVKit seek must not erase a bookmark.
+        if !allowRestart, !entry.isFinished, entry.position <= 15,
+           let previous = playbackEntry(postId: entry.postId, seasonId: entry.seasonId, episodeId: entry.episodeId),
+           previous.canResume || previous.isFinished { return false }
+        if let old = checkpoint, old.postId != entry.postId || old.seasonId != entry.seasonId || old.episodeId != entry.episodeId {
+            _ = finishPlayback(session: session)
+        }
         checkpoint = entry
         if Date().timeIntervalSince(lastPersist) > 10 { persist() }
+        return true
     }
 
     /// Publish once when leaving the item, including when the last AVPlayer time was invalid.
-    func finishPlayback() -> Entry? {
-        guard let entry = checkpoint else { return nil }
+    func finishPlayback(session: UUID? = nil) -> Entry? {
+        guard session == activeSession, let entry = checkpoint else { return nil }
         checkpoint = nil
         entries[Self.key(entry.postId, entry.seasonId, entry.episodeId)] = entry
         persist()
@@ -79,6 +111,7 @@ final class WatchProgressStore {
 
     /// Forgets every saved position of a title (e.g. after removing it from "continue watching").
     func remove(postId: String) {
+        if checkpoint?.postId == postId { checkpoint = nil }
         entries = entries.filter { $0.value.postId != postId }
         persist()
     }

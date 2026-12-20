@@ -1,6 +1,26 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Медленная загрузка": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Slow connection"
+          }
+        }
+      }
+    },
+    "Восстанавливать фрагменты HLS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recover HLS segments"
+          }
+        }
+      }
+    },
     "%@ %@": {
       "localizations": {
         "en": {

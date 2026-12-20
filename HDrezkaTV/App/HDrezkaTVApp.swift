@@ -17,6 +17,7 @@ struct HDrezkaTVApp: App {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active {
                 CookieVault.save()
+                PlayerPresenter.currentPlayer?.captureProgress()
                 WatchProgressStore.shared.persist()
                 WatchStats.shared.persist()
             }

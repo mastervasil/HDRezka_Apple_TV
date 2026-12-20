@@ -15,6 +15,7 @@ final class FrozenVideoWatchdog {
     private var hasSeenVideo = false
     private var lastProgress: TimeInterval?
     private var lastFrameTime: Double?
+    private(set) var frameSerial: UInt64 = 0
     private var firstSampleTime: Double?
 
     func attach(to item: AVPlayerItem, recovering: Bool) {
@@ -49,6 +50,7 @@ final class FrozenVideoWatchdog {
         let itemTime = mappedTime.seconds.isFinite ? mappedTime : CMTime(seconds: playbackTime, preferredTimescale: 600)
         if output.hasNewPixelBuffer(forItemTime: itemTime),
            let shownAt = acquireFrame(from: output, at: itemTime) {
+            frameSerial &+= 1
             hasSeenVideo = true
             lastFrameTime = shownAt.seconds.isFinite ? shownAt.seconds : playbackTime
             lastProgress = now

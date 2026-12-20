@@ -38,6 +38,13 @@ struct SegmentSample {
 
 struct PlaybackSample: Encodable {
     enum Event: String, Encodable {
+        case relayActive, relayBypass, relayRetry, relayIncompatible, relayFailed, relayRepaired, relayAlternate
+        case bufferDraining, bufferRecovered, resumeNudge, resumeAdvanced, resumeFailed
+        case menuResume, menuRestart, menuNoPosition, progressPublished, progressProtected
+        case startSeekRetry, startSeekFailed
+        case seekResume, seekRealign, seekAdvanced, seekReload
+        case relayProbe, relaySession, relayOversize
+        case barShown, barHidden, recoveredFrame
         case reserveStart, reserveReady, reserveCancelled, handoff, handoffResult
         case segmentWarning, metricsEnded, rewindCorrection
         case pausePrepare, pausePrepared, pauseDeferred, pauseCancelled, pauseResume, pauseReload, pauseCorrection
@@ -62,6 +69,14 @@ struct PlaybackSample: Encodable {
     var rate = 0.0
     var empty = false
     var likelyToKeepUp = false
+    var frameWaitMS: Int?
+    var viaRelay: Bool?
+    var networkGeneration: Int?
+    var upstreamBytes: Int?
+    var mediaMS: Int?
+    var firstByteMS: Int?
+    var upstreamMS: Int?
+    var reusedConnection: Bool?
     var observedKbps: Int?
     var indicatedKbps: Int?
     var dropped: Int?
@@ -71,6 +86,7 @@ struct PlaybackSample: Encodable {
     var build: Int?
     var backupAhead: Double?
     var target: Double?
+    var mediaDuration: Double?
     var segmentMS: Double?
     var segmentTiming: SegmentTiming.Source?
     var segmentStatus: Int?

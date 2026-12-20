@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var isSearchingMirrors = false
     @AppStorage(StreamFormat.preferenceKey) private var streamFormat = StreamFormat.defaultFormat
     @AppStorage(FrozenVideoRecovery.key) private var recoversFrozenVideo = true
+    @AppStorage("hlsSegmentRepair") private var hlsSegmentRepair = true
     @AppStorage("proactiveHLS") private var proactiveHLS = true
     @AppStorage("fastStartup") private var fastStartup = true
     @AppStorage("showStreamRates") private var showStreamRates = true
@@ -80,6 +81,8 @@ struct SettingsView: View {
             Section {
                 Toggle("Пробовать второй источник при долгом запуске", isOn: $fastStartup)
                 Toggle("Восстанавливать зависшее видео", isOn: $recoversFrozenVideo)
+                Toggle("Восстанавливать фрагменты HLS", isOn: $hlsSegmentRepair)
+                    .disabled(streamFormat != .hls)
                 Toggle("Готовить резервный поток HLS", isOn: $proactiveHLS)
                     .disabled(!recoversFrozenVideo || streamFormat != .hls)
             } header: {

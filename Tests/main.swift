@@ -1,5 +1,32 @@
 import Foundation
 
+let qualities = ["480p", "1080p", "720p"].map { StreamQuality(label: $0, url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil) }
+precondition(QualityPreference.pick(from: qualities, allowPremium: true, preferred: "Лучшее")?.label == "1080p")
+let ultra = StreamQuality(label: "1080p Ultra", url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil, isPremium: true)
+let fourK = StreamQuality(label: "4K", url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil, isPremium: true)
+let no4K = qualities + [ultra, StreamQuality(label: "360p", url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil)]
+precondition(fourK.rank == 21600 && fourK.rank > ultra.rank)
+precondition(QualityPreference.pick(from: no4K, allowPremium: true, preferred: "4K") == ultra)
+precondition(QualityPreference.pick(from: no4K, allowPremium: false, preferred: "4K")?.label == "1080p")
+precondition(QualityPreference.pick(from: no4K + [fourK], allowPremium: true, preferred: "Лучшее") == fourK)
+precondition(QualityPreference.pick(from: no4K + [fourK], allowPremium: true, preferred: "1080p")?.label == "1080p")
+precondition(QualityPreference.pick(from: no4K + [fourK], allowPremium: true, preferred: "1080p Ultra") == ultra)
+precondition(QualityPreference.pick(from: qualities, allowPremium: true, preferred: "4K HDR")?.label == "1080p")
+let twoK = StreamQuality(label: "2K", url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil, isPremium: true)
+let with2K = no4K + [twoK]
+let menu = (with2K + [fourK]).sorted { $0.rank > $1.rank }.map(\.label)
+precondition(menu == ["4K", "2K", "1080p Ultra", "1080p", "720p", "480p", "360p"])
+precondition(QualityPreference.options == ["Лучшее"] + menu)
+for label in ["2K", "2к", "2 К HDR", "1440p"] {
+    precondition(StreamQuality(label: label, url: URL(string: "https://example.invalid/movie")!, fallbackURL: nil).rank == 14400)
+}
+precondition(QualityPreference.pick(from: with2K, allowPremium: true, preferred: "4K") == twoK)
+precondition(QualityPreference.pick(from: with2K, allowPremium: true, preferred: "Лучшее") == twoK)
+precondition(QualityPreference.pick(from: with2K, allowPremium: false, preferred: "4K")?.label == "1080p")
+precondition(QualityPreference.pick(from: no4K + [fourK], allowPremium: true, preferred: "2K") == ultra)
+precondition(QualityPreference.pick(from: with2K, allowPremium: true, preferred: "1080p Ultra") == ultra)
+print("Swift quality selection, 2K order and 4K/2K fallback OK")
+
 precondition(PlaybackSample.bufferAhead(5, ranges: [(25,90), (0,8), (8,11)]) == 6)
 precondition(PlaybackSample.bufferAhead(8, ranges: [(0,5), (10,14)]) == 0)
 var stall = PlaybackStall()
@@ -325,6 +352,53 @@ MainActor.assumeIsolated {
     _ = store.finishPlayback()
     precondition(store.last(postId: "42")?.episodeForMenu(in: episodesForMenu)?.episode == episode6)
     precondition(store.finishPlayback() == nil)
+    store.remove(postId: "42")
+    store.saveCheckpoint(progressAt(1200))
+    _ = store.finishPlayback()
+    store.saveCheckpoint(progressAt(1800))
+    precondition(store.last(postId: "42")?.position == 1200)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == 1797)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil, fromStart: true) == 0)
+    precondition(store.resumePosition(postId: "43", seasonId: nil, episodeId: nil) == nil)
+    precondition(store.resumePosition(postId: "42", seasonId: "1", episodeId: "5") == nil)
+    for value in [0, 1.5, 6, 15] {
+        precondition(!store.saveCheckpoint(progressAt(value)))
+        _ = store.finishPlayback()
+        store.persist()
+        precondition(WatchProgressStore(defaults: prefs).last(postId: "42")?.position == 1800)
+    }
+    precondition(store.saveCheckpoint(progressAt(5), allowRestart: true))
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == nil)
+    store.saveCheckpoint(progressAt(5520, episode: true))
+    precondition(!store.saveCheckpoint(progressAt(1, episode: true)))
+    precondition(store.finishPlayback()?.episodeForMenu(in: episodesForMenu)?.episode == episode6)
+    store.remove(postId: "42")
+    precondition(store.last(postId: "42") == nil && store.finishPlayback() == nil)
+    print("Resume, short opens, explicit restart, title and episode isolation OK")
+
+    let first = UUID(), second = UUID()
+    store.beginPlayback(first)
+    precondition(store.saveCheckpoint(progressAt(1800), session: first))
+    // "Watch" is still drawn while AVKit finishes dismissing. At tap time we
+    // must resolve the live checkpoint even with no published entry.
+    precondition(store.entry(postId: "42", seasonId: nil, episodeId: nil) == nil)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == 1797)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil, fromStart: true) == 0)
+    store.beginPlayback(second)
+    precondition(store.entry(postId: "42", seasonId: nil, episodeId: nil)?.position == 1800)
+    precondition(!store.saveCheckpoint(progressAt(1), session: second))
+    precondition(store.saveCheckpoint(progressAt(3550), session: second))
+    precondition(!store.saveCheckpoint(progressAt(200), session: first))
+    precondition(store.finishPlayback(session: first) == nil)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == 3547)
+    precondition(store.finishPlayback(session: second)?.position == 3550)
+    precondition(store.finishPlayback(session: second) == nil)
+    let reopened = WatchProgressStore(defaults: prefs)
+    precondition(reopened.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == 3547)
+    precondition(store.saveCheckpoint(progressAt(5520), session: second))
+    precondition(store.finishPlayback(session: second)?.hideFromContinue == true)
+    precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == nil)
+    print("Back, stale Watch button, late dismissal, explicit restart and 92% OK")
     print("Menu progress published on exit only, persistent recovery and replay OK")
 }
 
@@ -376,3 +450,132 @@ hosts.note(hls.sources[0], slow: true, at: 611)
 hosts.note(hls.sources[0], slow: false, at: 612)
 precondition(hosts.order(hls.sources, at: 613) == [0,1,2,3])
 print("Slow start trace, MP4 fallback, hard failure, timeout and host priority OK")
+
+// Growth alone must never suppress an in-place resume.
+func checkUnderrunTrace(_ samples: [(Double, Double)], thresholdTime: Double, at position: Double) {
+    var policy = UnderrunRecovery()
+    policy.stalled(now: 0, position: position, ahead: 0.09)
+    for (time, ahead) in samples {
+        let action = policy.tick(now: time, position: position, ahead: ahead, rate: 1,
+                                 remaining: 300, waiting: true, intended: true)
+        precondition(action == (time == thresholdTime ? .resume : .none))
+    }
+    precondition(policy.tick(now: thresholdTime + 1, position: position + 0.8, ahead: 6,
+                             rate: 1, remaining: 300, waiting: false, intended: true) == .advanced)
+    precondition(!policy.pending)
+}
+checkUnderrunTrace([(0.43,0.58),(2.55,3.03),(4.55,5.1),(7.55,7.55)], thresholdTime: 7.55, at: 400)
+checkUnderrunTrace([(0.33,0.58),(2.44,2.05),(5.43,4.01),(7.43,5.49),(7.92,6.08)], thresholdTime: 7.92, at: 500)
+for rate in [0.5, 1.0, 1.5, 2.0] {
+    var policy = UnderrunRecovery()
+    policy.stalled(now: 0, position: 400, ahead: 0.1)
+    func testTick(_ time: Double, _ buffer: Double, intended: Bool = true, end: Double = 500) -> UnderrunRecovery.Action {
+        policy.tick(now: time, position: 400, ahead: buffer, rate: rate,
+                    remaining: end, waiting: true, intended: intended)
+    }
+    precondition(testTick(1, 20) == .none)
+    precondition(testTick(3, 5 * rate) == .none)
+    precondition(testTick(4, 6 * rate) == .resume)
+    precondition(testTick(5, 8 * rate) == .none)
+    precondition(testTick(6, 10 * rate) == .reload)
+    precondition(testTick(7, 12 * rate) == .none)
+    policy.stalled(now: 80, position: 400, ahead: 0)
+    precondition(testTick(90, 8 * rate) == .none && testTick(95, 12 * rate) == .resume)
+    precondition(testTick(96, 16, intended: false) == .none && testTick(99, 20) == .none)
+    policy.stalled(now: 140, position: 400, ahead: 0)
+    policy.cancel()
+    precondition(testTick(150, 30) == .none)
+    policy.stalled(now: 300, position: 400, ahead: 0)
+    precondition(testTick(303, 1.8, end: 1.8) == .resume)
+    var paused = UnderrunRecovery()
+    paused.stalled(now: 0, position: 100, ahead: 0.09)
+    precondition(paused.tick(now: 9, position: 100, ahead: 20, rate: rate,
+                             remaining: 200, waiting: false, intended: false) == .none)
+    precondition(!paused.pending)
+}
+print("30s/40s buffering, pause, seek, repeat underrun, speed and end OK")
+
+for (first, second, initial) in [(7.891,7.674,39.9), (8.280,8.450,22.1)] {
+    var trend = DeliveryTrend()
+    func measure(_ t: Double, _ ahead: Double) {
+        trend.update(now: t, position: 500 + t, ahead: ahead, rate: 1, duration: 3600, capacity: 75)
+    }
+    measure(0, initial)
+    trend.transfer(seconds: 6, elapsed: first, rate: 1, end: first)
+    measure(first, initial + 6 - first)
+    precondition(!trend.atRisk)
+    trend.transfer(seconds: 6, elapsed: second, rate: 1, end: first + second)
+    measure(first + second, initial + 12 - first - second)
+    precondition(trend.atRisk)
+    measure(first + second + 1, initial + 12.5 - first - second)
+    precondition(trend.atRisk)
+    measure(first + second + 5, 72)
+    precondition(!trend.atRisk)
+}
+var drift = DeliveryTrend()
+for second in 0...14 {
+    let t = Double(second)
+    drift.update(now: t, position: 100 + t, ahead: 36 - t / 4, rate: 1, duration: 900, capacity: 75)
+}
+precondition(drift.atRisk)
+var driftingForecast = BufferForecast()
+let movingPlan = driftingForecast.drainingPlan(now: 100, position: 100, ahead: 30, speed: 1, duration: 900)!
+precondition(movingPlan.target == 110)
+precondition(driftingForecast.drainingPlan(now: 101, position: 101, ahead: 28, speed: 1, duration: 900) == nil)
+print("Declining buffer with HTTP 200, overlapping transfers and direct path OK")
+
+// Exercise two interruptions on a single item, including a second stall within 120 s.
+var sequence = UnderrunRecovery()
+func replay(_ t: Double, at p: Double, with ahead: Double, playing: Bool = false) -> UnderrunRecovery.Action {
+    sequence.tick(now: t, position: p, ahead: ahead, rate: 1, remaining: 900,
+                  waiting: !playing, intended: true)
+}
+sequence.stalled(now: 0, position: 400, ahead: 0.09)
+precondition(replay(7.55, at: 400, with: 7.55) == .resume)
+precondition(replay(8.55, at: 401, with: 7, playing: true) == .advanced)
+sequence.stalled(now: 106.11, position: 500, ahead: 0.09)
+precondition(replay(114.03, at: 500, with: 6.08) == .none)
+precondition(replay(122.98, at: 500, with: 12.08) == .resume)
+precondition(replay(123.98, at: 501, with: 12.3, playing: true) == .advanced)
+precondition(plan.stillNeeded(position: 733, ahead: 17.49, speed: 1))
+var healthy = DeliveryTrend()
+for t in 0...60 {
+    let elapsed = Double(t)
+    if t % 6 == 0 { healthy.transfer(seconds: 6, elapsed: 0.4, rate: 1, end: elapsed) }
+    healthy.update(now: elapsed, position: 50 + elapsed, ahead: 42 - Double(t % 6),
+                   rate: 1, duration: 2000, capacity: 75)
+    precondition(!healthy.atRisk)
+}
+print("Same-item 6/12s recovery, partial refill and healthy buffer OK")
+
+do {
+    var repair = BufferedSeekRecovery()
+    func step(_ now: Double, _ position: Double = 300.5, ahead: Double = 80,
+              intended: Bool = true, waiting: Bool = true) -> BufferedSeekRecovery.Action {
+        repair.tick(now: now, position: position, ahead: ahead, rate: 1, intended: intended, waiting: waiting)
+    }
+    repair.jump(now: 0, position: 300.5)
+    precondition(step(0.2) == .wait)
+    precondition(step(2.27) == .resume)
+    precondition(step(3.3) == .wait)
+    precondition(step(4.28) == .realign)
+    repair.jump(now: 4.29, position: 300.5)
+    precondition(step(5.3) == .wait)
+    precondition(step(7.4) == .reload)
+    precondition(step(9) == .none)
+    repair.jump(now: 10, position: 300.5)
+    precondition(step(12) == .resume)
+    precondition(step(13, 301.3, waiting: false) == .advanced)
+    precondition(step(20) == .none)
+    repair.jump(now: 21, position: 310.5)
+    repair.jump(now: 22, position: 300.5)
+    precondition(step(23) == .wait)
+    precondition(step(24) == .resume)
+    precondition(step(25, intended: false) == .none)
+    precondition(step(28) == .none)
+    repair.jump(now: 30, position: 300.5)
+    precondition(step(32, ahead: 0.1) == .none)
+    repair.jump(now: 33, position: 300.5)
+    precondition(step(35, 301.5, waiting: false) == .none)
+    print("Buffered seek recovery, rapid navigation, manual pause and bounded fallback OK")
+}

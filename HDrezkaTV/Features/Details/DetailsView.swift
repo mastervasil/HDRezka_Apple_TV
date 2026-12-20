@@ -336,13 +336,13 @@ struct DetailsView: View {
                     }
                     .focused($isPlayFocused)
                     Button {
-                        model.play(from: 0)
+                        model.play(fromStart: true)
                     } label: {
                         Label("Сначала", systemImage: "backward.end.fill")
                     }
                 } else {
                     Button {
-                        model.play(from: 0)
+                        model.play()
                     } label: {
                         Label("Смотреть", systemImage: "play.fill")
                     }

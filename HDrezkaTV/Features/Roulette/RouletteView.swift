@@ -387,7 +387,7 @@ private struct RouletteResult: View {
                 let entry = progress.entry(postId: details.postId, seasonId: nil, episodeId: nil)
                 let resumes = entry?.canResume == true
                 Button {
-                    model.play(from: resumes ? nil : 0)
+                    model.play()
                 } label: {
                     Label(resumes ? "Продолжить" : "Смотреть", systemImage: "play.fill")
                 }
