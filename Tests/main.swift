@@ -579,3 +579,37 @@ do {
     precondition(step(35, 301.5, waiting: false) == .none)
     print("Buffered seek recovery, rapid navigation, manual pause and bounded fallback OK")
 }
+
+do {
+    var policy = FallbackRecovery()
+    func tick(_ t: Double, _ ahead: Double, at position: Double = 300.5,
+              playing: Bool = false, pause: Bool = false, hasHLS: Bool = true) -> Bool {
+        policy.shouldReturn(now: t, position: position, ahead: ahead, rate: 1,
+                            waiting: !playing, intended: !pause, hasHLS: hasHLS)
+    }
+    // On a slow fallback transfer, AVPlayer's average rate can still look healthy.
+    policy.stalled(now: 0, position: 300.5)
+    precondition(!tick(0.1, 0.16, playing: true))
+    precondition(!tick(1, 0.3))
+    policy.stalled(now: 1.1, position: 300.5)
+    precondition(tick(2, 0.45))
+    precondition(!tick(3, 0.6))
+    policy.stalled(now: 10, position: 300.5)
+    precondition(!tick(12, 0.1))
+    policy.stalled(now: 61, position: 300.5)
+    precondition(!tick(63, 0.2, pause: true) && !tick(64, 0.2))
+    policy.stalled(now: 65, position: 300.5)
+    precondition(!tick(67, 0.2, hasHLS: false))
+    policy.stalled(now: 68, position: 300.5)
+    precondition(!tick(70, 0.2, at: 290.5))
+    policy.stalled(now: 71, position: 300.5)
+    precondition(!tick(73, 4.2))
+    policy.stalled(now: 75, position: 300.5)
+    policy.cancel()
+    precondition(!tick(77, 0.1))
+    policy.stalled(now: 80, position: 300.5)
+    precondition(!tick(95, 0.1))
+    policy.stalled(now: 96, position: 300.5)
+    precondition(tick(98, 1.2))
+    print("MP4 fallback stall, HLS return, refill, pause, manual seek and cooldown OK")
+}

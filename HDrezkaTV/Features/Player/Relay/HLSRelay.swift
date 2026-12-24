@@ -11,26 +11,34 @@ final class HLSRelay {
     private var connections: [ObjectIdentifier: NWConnection] = [:]
     private var jobs: [ObjectIdentifier: Task<Void, Never>] = [:]
 
-    func start() {
+    enum Availability { case healthy, restored, unavailable, obsolete }
+    private let identity = UUID().uuidString
+
+    func start() { listen(on: .any) }
+
+    private func listen(on requestedPort: NWEndpoint.Port) {
         guard listener == nil else { return }
         let params = NWParameters.tcp
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: requestedPort)
         params.requiredInterfaceType = .loopback
         guard let server = try? NWListener(using: params) else { return }
         listener = server
         server.stateUpdateHandler = { [weak self, weak server] state in
             MainActor.assumeIsolated {
                 guard let self, let server, self.listener === server else { return }
+                #if RELAY_TEST
+                if self.simulateStalePort { return }
+                #endif
                 switch state {
                 case .ready: self.port = server.port?.rawValue
-                case .failed, .cancelled: self.stop()
+                case .failed, .cancelled: self.closeListener()
                 default: break
                 }
             }
         }
-        server.newConnectionHandler = { [weak self] connection in
+        server.newConnectionHandler = { [weak self, weak server] connection in
             MainActor.assumeIsolated {
-                guard let self, self.port != nil, self.connections.count < 6,
+                guard let self, let server, self.listener === server, self.port != nil, self.connections.count < 6,
                       case .hostPort(let host, _) = connection.endpoint,
                       case .ipv4(let address) = host, address == .loopback else {
                     connection.cancel()
@@ -68,11 +76,75 @@ final class HLSRelay {
     }
 
     func stop() {
+        closeListener()
+        keep([])
+    }
+
+    private func closeListener() {
+        #if RELAY_TEST
+        simulateStalePort = false
+        #endif
         listener?.cancel()
         listener = nil
         port = nil
-        keep([])
         for id in Array(connections.keys) { close(id) }
+    }
+
+    #if RELAY_TEST
+    // Simulate a socket lost during suspension, including a stale "ready" state.
+    func holdPortForTest(_ value: UInt16) { listen(on: NWEndpoint.Port(rawValue: value)!) }
+    private var simulateStalePort = false
+    func simulateSleep() {
+        simulateStalePort = true
+        listener?.cancel()
+    }
+    #endif
+
+    // A ready NWListener can have lost its socket while the app was suspended.
+    // Probe loopback only, without sending a stream URL or triggering a CDN read.
+    private func reachable(_ expected: UInt16) async -> Bool {
+        guard port == expected,
+              let url = URL(string: "http://127.0.0.1:\(expected)/health") else { return false }
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForRequest = 1
+        config.timeoutIntervalForResource = 1
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        var request = URLRequest(url: url)
+        request.httpMethod = "HEAD"
+        guard let (_, raw) = try? await session.data(for: request),
+              let response = raw as? HTTPURLResponse else { return false }
+        return response.url == url && response.statusCode == 204 &&
+            response.value(forHTTPHeaderField: "X-Relay-ID") == identity
+    }
+
+    // Rebind the same port and retain registered paths. AVPlayer can keep the
+    // existing item, its buffer and paused state. Never revive a retired route.
+    func restore(_ url: URL) async -> Availability {
+        guard url.host == "127.0.0.1", let value = url.port, let expected = UInt16(exactly: value),
+              let socket = NWEndpoint.Port(rawValue: expected),
+              let key = url.path.split(separator: "/").first.map(String.init),
+              let origin = origins[key] else { return .obsolete }
+        func active() -> Bool { !Task.isCancelled && origins[key] === origin }
+        guard active() else { return .obsolete }
+        if await reachable(expected) { return active() ? .healthy : .obsolete }
+        guard active() else { return .obsolete }
+        if let port, port != expected { return .unavailable }
+        closeListener()
+        listen(on: socket)
+        for _ in 0..<40 where port == nil && listener != nil {
+            try? await Task.sleep(for: .milliseconds(25))
+            guard active() else { return .obsolete }
+        }
+        guard active() else { return .obsolete }
+        if await reachable(expected) { return active() ? .restored : .obsolete }
+        guard active() else { return .obsolete }
+        closeListener()
+        start()
+        return .unavailable
     }
 
     private func close(_ id: ObjectIdentifier) {
@@ -122,6 +194,10 @@ final class HLSRelay {
               request[1].hasPrefix("/"), let port,
               lines.contains(where: { $0.lowercased() == "host: 127.0.0.1:\(port)" }) else {
             send(connection, status: "400 Bad Request")
+            return
+        }
+        if request[0] == "HEAD", request[1] == "/health" {
+            send(connection, status: "204 No Content", extra: "X-Relay-ID: \(identity)\r\n", head: true)
             return
         }
         let path = request[1].dropFirst().split(separator: "/", maxSplits: 1)

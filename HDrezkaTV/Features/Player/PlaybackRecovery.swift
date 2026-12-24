@@ -148,3 +148,32 @@ struct BufferedSeekRecovery {
         return .resume
     }
 }
+
+// Only MP4 reached as a fallback from HLS is eligible. A healthy direct file,
+// explicit MP4 selection, manual pause or a new seek must not start a reload.
+struct FallbackRecovery {
+    private var stalledAt: (time: Double, position: Double)?
+    private var lastReturn: Double?
+
+    mutating func cancel() { stalledAt = nil }
+
+    mutating func stalled(now: Double, position: Double) {
+        guard position.isFinite, position > 0, stalledAt == nil else { return }
+        stalledAt = (now, position)
+    }
+
+    mutating func shouldReturn(now: Double, position: Double, ahead: Double, rate: Double,
+                               waiting: Bool, intended: Bool, hasHLS: Bool) -> Bool {
+        guard let onset = stalledAt else { return false }
+        guard intended, hasHLS, position.isFinite, abs(position - onset.position) < 0.25,
+              ahead.isFinite, ahead < 3 * rate, now - onset.time < 8 else {
+            cancel()
+            return false
+        }
+        guard waiting, now - onset.time >= 1.5 else { return false }
+        cancel()
+        guard now - (lastReturn ?? -.infinity) >= 60 else { return false }
+        lastReturn = now
+        return true
+    }
+}

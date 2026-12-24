@@ -31,6 +31,17 @@ struct RelayIntegration {
             precondition(player.currentTime().seconds >= 1)
             player.pause()
             let at = player.currentTime().seconds
+            let before = await idleRelay.restore(root)
+            precondition(before == .healthy)
+            idleRelay.simulateSleep()
+            try await Task.sleep(for: .milliseconds(250))
+            let after = await idleRelay.restore(root)
+            precondition(after == .restored)
+            let again = await idleRelay.restore(root)
+            precondition(again == .healthy && idleRelay.port.map(Int.init) == root.port)
+            let (_, response) = try await URLSession.shared.data(from: root)
+            precondition((response as? HTTPURLResponse)?.statusCode == 200)
+            print("Stale listener restored at original URL with paused AVPlayer OK")
             try await Task.sleep(for: .seconds(42))
             precondition(player.timeControlStatus == .paused && abs(player.currentTime().seconds - at) < 0.15)
             player.play()
@@ -38,6 +49,9 @@ struct RelayIntegration {
             precondition(player.currentItem === item && player.currentTime().seconds > at + 2)
             player.pause()
             player.replaceCurrentItem(with: nil)
+            idleRelay.stop()
+            let closed = await idleRelay.restore(root)
+            precondition(closed == .obsolete && idleRelay.port == nil)
             print("42s manual pause, explicit play and continuity OK")
         }
         let relay = HLSRelay()
@@ -74,6 +88,29 @@ struct RelayIntegration {
             return data
         }
         _ = try await request(URL(string: "http://127.0.0.1:\(port)/invalid/index.m3u8")!, 404)
+        // Another listener owns the old port. Its 204 response is not ours.
+        let stale = HLSRelay()
+        stale.start()
+        for _ in 0..<100 where stale.port == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let oldPort = stale.port!
+        let direct = URL(string: base + "/ts/rebind/index.m3u8")!
+        let expired = stale.register(source: direct, mirror: nil) { _, _ in }!
+        stale.simulateSleep()
+        try await Task.sleep(for: .milliseconds(200))
+        let occupant = HLSRelay()
+        occupant.holdPortForTest(oldPort)
+        for _ in 0..<100 where occupant.port == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(occupant.port == oldPort)
+        let result = await stale.restore(expired)
+        precondition(result == .unavailable)
+        _ = try await request(direct)
+        for _ in 0..<100 where stale.port == nil { try await Task.sleep(for: .milliseconds(20)) }
+        precondition(stale.port != nil && stale.port != oldPort)
+        let fresh = stale.register(source: direct, mirror: nil) { _, _ in }!
+        _ = try await request(fresh)
+        stale.stop()
+        occupant.stop()
+        print("Occupied port detected, direct HLS and fresh relay available OK")
         let unsupported = register("/ts/a/protected.m3u8", nil)
         let original = try await request(unsupported)
         precondition(String(decoding: original, as: UTF8.self).contains("EXT-X-KEY"))

@@ -38,6 +38,7 @@ struct SegmentSample {
 
 struct PlaybackSample: Encodable {
     enum Event: String, Encodable {
+        case relayWakeCheck, relayHealthy, relayRestored, relayUnavailable, directHLS, returnToHLS
         case relayActive, relayBypass, relayRetry, relayIncompatible, relayFailed, relayRepaired, relayAlternate
         case bufferDraining, bufferRecovered, resumeNudge, resumeAdvanced, resumeFailed
         case menuResume, menuRestart, menuNoPosition, progressPublished, progressProtected
