@@ -90,6 +90,8 @@ struct PosterCard: View {
     var width: CGFloat = 250
     /// Shown on a long press; no menu when empty.
     var actions: [CardAction] = []
+    /// Set where the page moves the focus between its cards, each named by its id.
+    var focus: FocusState<String?>.Binding?
 
     @FocusState private var isFocused: Bool
     /// The site's card for the title, shown once the poster has kept the focus a moment; the screen
@@ -115,7 +117,8 @@ struct PosterCard: View {
                     }
             }
             .buttonStyle(.card)
-            .focused($isFocused))
+            .focused($isFocused)
+            .place(item.id, in: focus))
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)
@@ -375,6 +378,7 @@ struct MediaRow: View {
 /// A vertical grid of posters that asks for more when its last item appears.
 struct MediaGrid: View {
     let items: [MediaItem]
+    var focus: FocusState<String?>.Binding?
     var onReachEnd: () async -> Void = {}
     /// After onReachEnd so a trailing closure keeps meaning onReachEnd.
     var actions: (MediaItem) -> [CardAction] = { _ in [] }
@@ -395,7 +399,7 @@ struct MediaGrid: View {
             } else {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 60) {
                     ForEach(visible) { item in
-                        PosterCard(item: item, actions: actions(item))
+                        PosterCard(item: item, actions: actions(item), focus: focus)
                             .onAppear {
                                 if item.id == visible.last?.id {
                                     Task { await onReachEnd() }
@@ -414,6 +418,17 @@ struct MediaGrid: View {
             // The list ended: nothing more to wait for.
             if !items.isEmpty, visible.isEmpty { extraPages = Self.maxExtraPages }
         }
+    }
+}
+
+/// A page with nothing on it yet. The spinner takes the focus: with nothing to focus, tvOS counts Back
+/// as leaving the app, not the page.
+struct LoadingPage: View {
+    var body: some View {
+        ProgressView()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .focusable()
+            .focusEffectDisabled()
     }
 }
 
@@ -449,8 +464,8 @@ struct EmptyStateView: View {
 }
 
 /// Footer for paged grids: spinner, error with retry, or empty state.
-struct PagedFooter: View {
-    let loader: PagedLoader
+struct PagedFooter<Item: Identifiable & Sendable>: View where Item.ID == String {
+    let loader: PagedLoader<Item>
     var emptyText = String(localized: "Ничего не найдено")
 
     var body: some View {
@@ -467,12 +482,48 @@ struct PagedFooter: View {
     }
 }
 
+extension Notification.Name {
+    /// Posted when a page opened over a section closes. The section stays in place under the page, so
+    /// neither its `onAppear` nor its `task` runs again.
+    static let pageClosed = Notification.Name("pageClosed")
+}
+
 extension View {
     func mediaDestinations() -> some View {
         quickInfoLayer()
-            .navigationDestination(for: MediaItem.self) { DetailsView(item: $0).quickInfoLayer() }
-            .navigationDestination(for: Listing.self) { ListingView(listing: $0).quickInfoLayer() }
-            .navigationDestination(for: PersonLink.self) { PersonView(person: $0).quickInfoLayer() }
+            .navigationDestination(for: MediaItem.self) { page(DetailsView(item: $0)) }
+            .navigationDestination(for: Listing.self) { page(ListingView(listing: $0)) }
+            .navigationDestination(for: PersonLink.self) { page(PersonView(person: $0)) }
+    }
+
+    private func page(_ content: some View) -> some View {
+        content
+            .quickInfoLayer()
+            .onDisappear { NotificationCenter.default.post(name: .pageClosed, object: nil) }
+    }
+
+    /// Brings a section up to date when a page over it closes, and moves the focus on if the card the page
+    /// was opened from is gone: tvOS would leave it on the missing card, with nothing lit.
+    /// - Parameter next: The card to go to in place of this one; nil while it is still there.
+    func refocuses(
+        _ focused: FocusState<String?>.Binding, from place: String?,
+        after update: @escaping @MainActor () async -> Void, to next: @escaping @MainActor (String) -> String?
+    ) -> some View {
+        onReceive(NotificationCenter.default.publisher(for: .pageClosed)) { _ in
+            Task { @MainActor in
+                async let updated: Void = update()
+                // Long enough for the page to slide away.
+                try? await Task.sleep(for: .milliseconds(500))
+                await updated
+                if let place, let card = next(place) { focused.wrappedValue = card }
+            }
+        }
+    }
+
+    /// Names a card for the page it is on; a page that does not move the focus passes nil.
+    @ViewBuilder
+    func place(_ id: String, in focus: FocusState<String?>.Binding?) -> some View {
+        if let focus { focused(focus, equals: id) } else { self }
     }
 }
 

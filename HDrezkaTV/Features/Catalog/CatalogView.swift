@@ -21,7 +21,7 @@ struct CatalogView: View {
     @State private var sort: Sort = .filter(.last)
     /// nil is "за всё время".
     @State private var bestYear: Int?
-    @State private var loader = PagedLoader()
+    @State private var loader = PagedLoader<MediaItem>()
 
     private static let years = Array((1896...Calendar.current.component(.year, from: Date()) + 1).reversed())
 
@@ -69,7 +69,7 @@ struct CatalogView: View {
             if isStudio, sort == .best { sort = .filter(.last) }
         }
         .task(id: key) {
-            guard loader.key != key || (loader.items.isEmpty && loader.error == nil) else { return }
+            guard loader.needs(key) else { return }
             let section = section, genre = genre, sort = sort, year = bestYear
             loader.reset(key: key) { page in
                 switch sort {
@@ -151,7 +151,13 @@ struct ListingView: View {
     let listing: Listing
 
     @State private var filter: CatalogFilter = .last
-    @State private var loader = PagedLoader()
+    @State private var loader = PagedLoader<MediaItem>()
+
+    /// No sort to pick, no titles and no «Повторить»: then the footer holds the focus, so Back leaves the
+    /// page and not the app.
+    private var hasNothingToFocus: Bool {
+        !listing.isSortable && loader.error == nil && !loader.items.contains(where: ParentalControl.shared.allows)
+    }
 
     var body: some View {
         ScrollView {
@@ -169,13 +175,15 @@ struct ListingView: View {
 
                 MediaGrid(items: loader.items) { await loader.loadMore() }
                 PagedFooter(loader: loader, emptyText: listing.isSortable ? String(localized: "Здесь пока ничего нет. Попробуйте другую сортировку.") : "Здесь пока ничего нет")
+                    .focusable(hasNothingToFocus)
+                    .focusEffectDisabled()
             }
             .padding(.horizontal, 80)
             .padding(.vertical, 40)
         }
         .task(id: filter) {
             let key = filter.rawValue
-            guard loader.key != key || (loader.items.isEmpty && loader.error == nil) else { return }
+            guard loader.needs(key) else { return }
             let listing = listing, filter = filter
             loader.reset(key: key) { page in
                 try await RezkaClient.shared.listing(listing.path, filter: listing.isSortable ? filter : nil, page: page)

@@ -16,7 +16,7 @@ struct PersonView: View {
         ZStack {
             switch state {
             case .loading:
-                ProgressView()
+                LoadingPage()
             case let .failed(error):
                 ErrorStateView(error: error) { await load() }
             case let .loaded(details):

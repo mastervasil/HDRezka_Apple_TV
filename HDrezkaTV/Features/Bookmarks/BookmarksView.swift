@@ -8,9 +8,9 @@ final class BookmarksModel {
     private(set) var isLoadingFolders = false
     private(set) var foldersError: Error?
     var actionError: String?
-    /// Set when bookmarks changed elsewhere (a details page); the screen reloads when shown again.
+    /// Set when bookmarks changed on a title page; the list reloads once the page closes.
     var isStale = false
-    let loader = PagedLoader()
+    let loader = PagedLoader<MediaItem>()
 
     var selectedFolder: BookmarkFolder? {
         folders.first { $0.id == selectedFolderId }
@@ -29,12 +29,12 @@ final class BookmarksModel {
         isLoadingFolders = false
     }
 
-    func showSelectedFolder(force: Bool = false) async {
+    func showSelectedFolder() async {
         guard let folder = selectedFolderId else {
             loader.clear()
             return
         }
-        guard force || loader.key != folder else { return }
+        guard loader.key != folder else { return }
         loader.reset(key: folder) { page in
             try await RezkaClient.shared.bookmarks(folder: folder, page: page)
         }
@@ -42,8 +42,12 @@ final class BookmarksModel {
     }
 
     func reload() async {
+        isStale = false
         await loadFolders()
-        await showSelectedFolder(force: true)
+        // Another folder on screen by now loads on its own.
+        guard loader.key == selectedFolderId else { return }
+        // The old list stays if the site did not answer: ask again next time.
+        if await !loader.reload() { isStale = true }
     }
 
     // MARK: Folders
@@ -128,6 +132,9 @@ struct BookmarksView: View {
     @State private var editor: Editor?
     @State private var folderName = ""
     @State private var confirmDelete = false
+    /// The card that had the focus last.
+    @State private var place: String?
+    @FocusState private var focused: String?
 
     var body: some View {
         ScrollView {
@@ -136,7 +143,7 @@ struct BookmarksView: View {
                     folderBar
                 }
 
-                MediaGrid(items: model.loader.items, onReachEnd: { await model.loader.loadMore() }, actions: actions(for:))
+                MediaGrid(items: model.loader.items, focus: $focused, onReachEnd: { await model.loader.loadMore() }, actions: actions(for:))
                 if model.selectedFolderId != nil {
                     PagedFooter(loader: model.loader, emptyText: String(localized: "В этой папке пока пусто. Добавляйте сюда фильмы и сериалы кнопкой «В закладки» в их карточке."))
                 }
@@ -170,9 +177,10 @@ struct BookmarksView: View {
         }
         .onAppear {
             guard model.isStale else { return }
-            model.isStale = false
             Task { await model.reload() }
         }
+        .onChange(of: focused) { if let focused { place = focused } }
+        .refocuses($focused, from: place, after: { if model.isStale { await model.reload() } }, to: card(after:))
         .alert(editor == .rename ? "Переименовать папку" : "Новая папка", isPresented: Binding(
             get: { editor != nil },
             set: { if !$0 { editor = nil } }
@@ -229,6 +237,7 @@ struct BookmarksView: View {
                             }
                         }
                     }
+                    .place(folder.id, in: $focused)
                 }
 
                 if let folder = model.selectedFolder {
@@ -258,6 +267,13 @@ struct BookmarksView: View {
         }
         .scrollClipDisabled()
         .focusSection()
+    }
+
+    /// The first title of the folder once this one is gone from it, or the folder itself when it is empty.
+    private func card(after place: String) -> String? {
+        let titles = model.loader.items.filter(ParentalControl.shared.allows).map(\.id)
+        guard !titles.contains(place), !model.folders.contains(where: { $0.id == place }) else { return nil }
+        return titles.first ?? model.selectedFolderId
     }
 
     /// Long-press menu on a poster: remove it from the folder or move it to another one.

@@ -39,7 +39,11 @@ enum PlayerPresenter {
     static func present(_ request: PlaybackRequest) {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         guard var top = (windows.first { $0.isKeyWindow } ?? windows.first)?.rootViewController else { return }
-        while let presented = top.presentedViewController { top = presented }
+        while let presented = top.presentedViewController {
+            // Pressed twice before the player came up: a second one over it would play on its own.
+            if presented is RezkaPlayerViewController { return }
+            top = presented
+        }
         top.present(RezkaPlayerViewController(request: request), animated: true)
     }
 }
@@ -107,7 +111,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
     private static let speedOptions: [Float] = [1, 1.25, 1.5, 1.75, 2]
 
-    private let subtitleLabel = UILabel()
+    private let subtitleView = SubtitleView()
     private let spinner = UIActivityIndicatorView(style: .large)
 
     private var timeObserver: Any?
@@ -115,9 +119,14 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var transportObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
     private var displayedBufferSeconds: Int?
+    private var endTime = EndTime()
+    private var displayedEnd: String?
     private var loadTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var remoteSaveTask: Task<Void, Never>?
+    private var errorTask: Task<Void, Never>?
+    /// The place the current load was asked for; nil resumes from the saved position.
+    private var loadStart: Double?
 
     private var pendingSeek: Double?
     private var bufferedSeek = BufferedSeekRecovery()
@@ -189,6 +198,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         userRestart = false
         cancelStartup()
         trimRelay()
+        loadStart = startAt
+        endTime.reset()
+        displayedEnd = nil
+        errorTask?.cancel()
         loadTask?.cancel()
         resetFrozenVideoRecovery()
         stall.reset()
@@ -196,7 +209,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         displayedBufferSeconds = nil
         spinner.startAnimating()
         cues = []
-        subtitleLabel.attributedText = nil
+        subtitleView.text = nil
         rebuildMenus()
 
         loadTask = Task { [weak self] in
@@ -231,7 +244,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                 spinner.stopAnimating()
                 report(.streamError, error: (error as NSError).code)
                 AuthSession.shared.handle(error)
-                showError(error)
+                showError(error, retryAt: startAt)
             }
         }
     }
@@ -271,7 +284,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         displayedBufferSeconds = nil
         lastTickTime = nil
         if recovering {
-            showSubtitle(nil)
+            subtitleView.text = nil
             spinner.startAnimating()
         }
 
@@ -504,7 +517,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             primary.replaceCurrentItem(with: nil)
             trimRelay()
             spinner.stopAnimating()
-            showError(item.error ?? URLError(.timedOut))
+            showError(item.error ?? URLError(.timedOut), retryAt: retryPosition)
         }
     }
 
@@ -557,7 +570,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             } else {
                 isRecovering = false
                 spinner.stopAnimating()
-                showError(item.error ?? RezkaError.noStreams)
+                showError(item.error ?? RezkaError.noStreams, retryAt: retryPosition)
             }
         default:
             break
@@ -598,7 +611,15 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                                         observed: relayActive ? (relaySpeed ?? 0) : (log?.observedBitrate ?? 0),
                                         bytes: log?.numberOfBytesTransferred ?? 0,
                                         mediaDuration: log?.segmentsDownloadedDuration ?? 0)
-        guard seconds != displayedBufferSeconds || rates != displayedRates else { return }
+        // While it opens or recovers the end stays as it was: the video is of the same length.
+        if isPreviewClip {
+            endTime.reset()
+        } else if valid {
+            endTime.update(now: Date(), position: position, duration: currentDuration, speed: Double(speed))
+        }
+        let end = endTime.label
+        guard seconds != displayedBufferSeconds || rates != displayedRates || end != displayedEnd else { return }
+        displayedEnd = end
         displayedBufferSeconds = seconds
         displayedRates = rates
         var items = item.externalMetadata.filter { $0.identifier != .iTunesMetadataTrackSubTitle }
@@ -719,7 +740,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private func selectSubtitle(_ track: SubtitleTrack?, remember: Bool = true) {
         subtitle = track
         cues = []
-        subtitleLabel.attributedText = nil
+        subtitleView.text = nil
         if remember { SubtitlePreference.current = track?.label }
         rebuildMenus()
 
@@ -736,10 +757,8 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private func setUpOverlay() {
         guard let overlay = contentOverlayView else { return }
 
-        subtitleLabel.numberOfLines = 0
-        subtitleLabel.textAlignment = .center
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-        overlay.addSubview(subtitleLabel)
+        subtitleView.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(subtitleView)
 
         spinner.color = .white
         spinner.hidesWhenStopped = true
@@ -747,30 +766,11 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         overlay.addSubview(spinner)
 
         NSLayoutConstraint.activate([
-            subtitleLabel.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
-            subtitleLabel.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -90),
+            subtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            subtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
+            subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -90),
             spinner.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
-        ])
-    }
-
-    private func showSubtitle(_ text: String?) {
-        guard let text else {
-            subtitleLabel.attributedText = nil
-            return
-        }
-        guard subtitleLabel.attributedText?.string != text else { return }
-        let shadow = NSShadow()
-        shadow.shadowColor = UIColor.black
-        shadow.shadowBlurRadius = 6
-        shadow.shadowOffset = CGSize(width: 0, height: 2)
-        subtitleLabel.attributedText = NSAttributedString(string: text, attributes: [
-            .font: UIFont.systemFont(ofSize: 48, weight: .semibold),
-            .foregroundColor: UIColor.white,
-            .strokeColor: UIColor.black,
-            .strokeWidth: -2.5,
-            .shadow: shadow,
         ])
     }
 
@@ -796,7 +796,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                 self.examineReserve()
             }
         }
-        if !cues.isEmpty { showSubtitle(WebVTT.text(at: time, in: cues)) }
+        if !cues.isEmpty { subtitleView.text = WebVTT.text(at: time, in: cues) }
         if Date().timeIntervalSince(lastLocalSave) > 5 { recordProgress() }
         countWatched(upTo: time)
         recoverFrozenVideoIfNeeded(at: time)
@@ -1773,7 +1773,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
     private var playbackSubtitle: AVMetadataItem? {
         guard let line = PlaybackInfo.line(season: request.seasonId, episode: request.episodeId,
-                                           seconds: displayedBufferSeconds, rates: displayedRates) else { return nil }
+                                           end: displayedEnd, seconds: displayedBufferSeconds, rates: displayedRates) else { return nil }
         return metadataItem(.iTunesMetadataTrackSubTitle, line as NSString)
     }
 
@@ -1800,12 +1800,45 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
-    private func showError(_ error: Error) {
+    /// Where a video that failed should go on from.
+    private var retryPosition: Double? {
+        let position = pendingSeek ?? currentPosition
+        return position > 1 ? position : loadStart
+    }
+
+    /// Asks the site for the same video again, which also renews links that ran out.
+    private func retry(at position: Double?) {
+        guard !isTornDown else { return }
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        stream = nil
+        quality = nil
+        // The same episode: keep what was chosen for what plays after it.
+        let choice = episodePlayback
+        load(startAt: position)
+        episodePlayback = choice
+        rebuildMenus()
+    }
+
+    private func showError(_ error: Error, retryAt position: Double?) {
         let alert = UIAlertController(title: String(localized: "Не удалось воспроизвести"), message: error.localizedDescription, preferredStyle: .alert)
+        let retry = UIAlertAction(title: String(localized: "Повторить"), style: .default) { [weak self] _ in
+            self?.retry(at: position)
+        }
+        alert.addAction(retry)
+        alert.preferredAction = retry
         alert.addAction(UIAlertAction(title: String(localized: "Закрыть"), style: .cancel) { [weak self] _ in
             self?.dismiss(animated: true)
         })
-        present(alert, animated: true)
+        // A menu open over the video, or still closing, would swallow the alert, so it waits for that.
+        errorTask?.cancel()
+        errorTask = Task { [weak self] in
+            while let self, !isTornDown, presentedViewController != nil {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            guard let self, !isTornDown, !Task.isCancelled else { return }
+            present(alert, animated: true)
+        }
     }
 
     private func finish() {
@@ -1826,6 +1859,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             NotificationCenter.default.post(name: .watchHistoryChanged, object: nil)
         }
         loadTask?.cancel()
+        errorTask?.cancel()
         subtitleTask?.cancel()
         clearPauseRepair()
         cancelReserve()

@@ -1,35 +1,8 @@
 import SwiftUI
 
-@MainActor
-@Observable
-final class CollectionsModel {
-    private(set) var items: [MediaCollection] = []
-    private(set) var isLoading = false
-    private(set) var error: Error?
-    private(set) var hasMore = true
-    private var page = 0
-
-    func loadMore() async {
-        guard hasMore, !isLoading else { return }
-        isLoading = true
-        error = nil
-        do {
-            let result = try await RezkaClient.shared.collections(page: page + 1)
-            page += 1
-            let known = Set(items.map(\.id))
-            items += result.items.filter { !known.contains($0.id) }
-            hasMore = result.hasMore
-        } catch where !error.isCancellation {
-            self.error = error
-            AuthSession.shared.handle(error)
-        } catch {}
-        isLoading = false
-    }
-}
-
 /// The site's collections ("Фильмы Netflix", "Сериалы 2024 года"…), with announcements first.
 struct CollectionsView: View {
-    @State private var model = CollectionsModel()
+    @State private var loader = PagedLoader<MediaCollection>()
 
     private let columns = Array(repeating: GridItem(.fixed(380), spacing: 48, alignment: .top), count: 4)
 
@@ -38,30 +11,25 @@ struct CollectionsView: View {
             VStack(alignment: .leading, spacing: 40) {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 60) {
                     CollectionCard(listing: .announcements, coverURL: nil, count: nil, icon: "megaphone")
-                    ForEach(model.items) { collection in
+                    ForEach(loader.items) { collection in
                         CollectionCard(listing: collection.listing, coverURL: collection.coverURL, count: collection.count)
                             .onAppear {
-                                if collection.id == model.items.last?.id {
-                                    Task { await model.loadMore() }
+                                if collection.id == loader.items.last?.id {
+                                    Task { await loader.loadMore() }
                                 }
                             }
                     }
                 }
 
-                Group {
-                    if model.isLoading {
-                        ProgressView().padding(40)
-                    } else if let error = model.error {
-                        ErrorStateView(error: error) { await model.loadMore() }
-                    }
-                }
-                .frame(maxWidth: .infinity)
+                PagedFooter(loader: loader)
             }
             .padding(.horizontal, 80)
             .padding(.vertical, 40)
         }
         .task {
-            if model.items.isEmpty { await model.loadMore() }
+            guard loader.needs("collections") else { return }
+            loader.reset(key: "collections") { try await RezkaClient.shared.collections(page: $0) }
+            await loader.loadMore()
         }
     }
 }

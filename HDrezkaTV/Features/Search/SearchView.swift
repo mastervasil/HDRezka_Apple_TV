@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SearchView: View {
     @State private var query = ""
-    @State private var loader = PagedLoader()
+    @State private var loader = PagedLoader<MediaItem>()
 
     var body: some View {
         ScrollView {

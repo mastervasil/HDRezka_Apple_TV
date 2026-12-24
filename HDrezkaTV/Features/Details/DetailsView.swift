@@ -124,6 +124,12 @@ struct DetailsView: View {
                         actions(details)
                             .padding(.top, 10)
                             .focusSection()
+                        // Here too: the episodes themselves, with the same words, are far down the page.
+                        if let error = model.episodesError, model.seasons.isEmpty {
+                            Text(error.localizedDescription)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                         extras(details)
                             .focusSection()
                         if model.translator?.isPremium == true, !auth.isPremium {
@@ -325,6 +331,12 @@ struct DetailsView: View {
                     .focused($isPlayFocused)
                 } else if model.isLoadingEpisodes {
                     ProgressView()
+                } else if model.episodesError != nil {
+                    Button {
+                        Task { await model.retryEpisodes() }
+                    } label: {
+                        Label("Повторить", systemImage: "arrow.clockwise")
+                    }
                 }
             } else {
                 let entry = progress.entry(postId: details.postId, seasonId: nil, episodeId: nil)
@@ -574,9 +586,13 @@ struct DetailsView: View {
             if model.isLoadingEpisodes {
                 ProgressView().padding(.horizontal, 80)
             } else if let error = model.episodesError {
-                Text(error.localizedDescription)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 80)
+                VStack(alignment: .leading, spacing: 24) {
+                    Text(error.localizedDescription)
+                        .foregroundStyle(.secondary)
+                    Button("Повторить") { Task { await model.retryEpisodes() } }
+                }
+                .padding(.horizontal, 80)
+                .focusSection()
             } else if let season = model.selectedSeason {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 36) {

@@ -7,12 +7,13 @@ enum PlaybackInfo {
         return Int(exactly: ahead.rounded(.down))
     }
 
-    static func line(season: String?, episode: String?, seconds: Int?, rates: PlaybackRates = .init()) -> String? {
+    static func line(season: String?, episode: String?, end: String? = nil, seconds: Int?, rates: PlaybackRates = .init()) -> String? {
         var fields: [String] = []
         if let season, !season.isEmpty, let episode, !episode.isEmpty {
             fields.append(String(localized: "Сезон \(season)"))
             fields.append(String(localized: "Серия \(episode)"))
         }
+        if let end { fields.append(String(localized: "До \(end)")) }
         if let seconds {
             fields.append(String(localized: "Буфер \(seconds) с"))
             if let stream = rates.stream { fields.append(String(localized: "Поток \(stream) Мбит/с")) }
@@ -20,6 +21,23 @@ enum PlaybackInfo {
         }
         return fields.isEmpty ? nil : fields.joined(separator: " · ")
     }
+}
+
+/// When the video ends if it plays on at this speed. Paused, it moves away with every minute.
+struct EndTime {
+    private(set) var date: Date?
+
+    mutating func reset() { date = nil }
+
+    mutating func update(now: Date, position: Double, duration: Double, speed: Double) {
+        guard position.isFinite, duration.isFinite, duration > 0, speed > 0 else { return }
+        let end = now.addingTimeInterval(max(duration - position, 0) / speed)
+        // It wavers by a fraction of a second between ticks, which near a full minute would flip the label.
+        if let date, abs(end.timeIntervalSince(date)) < 5 { return }
+        date = end
+    }
+
+    var label: String? { date?.formatted(date: .omitted, time: .shortened) }
 }
 
 struct PlaybackRates: Equatable {

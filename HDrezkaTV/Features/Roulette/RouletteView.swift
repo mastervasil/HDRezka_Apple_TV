@@ -350,10 +350,22 @@ private struct RouletteResult: View {
                         .lineLimit(3)
                         .frame(maxWidth: 1300)
                 }
+            } else if case let .failed(error) = model.state {
+                Text(error.localizedDescription)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 1200)
             } else {
                 ProgressView()
             }
             HStack(spacing: 30) {
+                if case .failed = model.state {
+                    Button {
+                        Task { await model.load() }
+                    } label: {
+                        Label("Повторить", systemImage: "arrow.clockwise")
+                    }
+                }
                 watchButton
                 NavigationLink(value: model.item) {
                     Label("Открыть карточку", systemImage: "info.circle")
@@ -382,6 +394,12 @@ private struct RouletteResult: View {
                     }
                 } else if model.isLoadingEpisodes {
                     ProgressView()
+                } else if model.episodesError != nil {
+                    Button {
+                        Task { await model.retryEpisodes() }
+                    } label: {
+                        Label("Повторить", systemImage: "arrow.clockwise")
+                    }
                 }
             } else {
                 let entry = progress.entry(postId: details.postId, seasonId: nil, episodeId: nil)

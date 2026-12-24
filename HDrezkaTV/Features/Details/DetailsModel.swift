@@ -136,6 +136,12 @@ final class DetailsModel {
         } catch {}
     }
 
+    /// Asks again for the episodes that did not come.
+    func retryEpisodes() async {
+        guard let details, let translator, episodesError != nil, !isLoadingEpisodes else { return }
+        await loadSeasons(details, translator)
+    }
+
     private func apply(_ seasons: [Season], postId: String) {
         self.seasons = seasons
         let lastSeason = WatchProgressStore.shared.last(postId: postId)?.seasonId
