@@ -157,8 +157,8 @@ final class HomeModel {
             if title == Self.newestTitle, loadingSection != newestSection, loaded[title] != nil { return }
             let resolved = title == Self.continueTitle ? visibleContinue(items) : items
             loaded[title] = resolved
-            if title == Self.continueTitle { TopShelfBridge.publish(items: resolved) }
             arrangeShelves()
+            publishTopShelf()
         case let .failure(error) where !error.isCancellation && title != Self.continueTitle:
             firstError = firstError ?? error
         default:
@@ -202,7 +202,11 @@ final class HomeModel {
     func reconcileContinue() {
         guard let items = loaded[Self.continueTitle] else { return }
         let visible = visibleContinue(items)
-        if visible != items { setContinue(visible) }
+        if visible != items {
+            setContinue(visible)
+        } else {
+            publishTopShelf()
+        }
     }
 
     /// Re-reads only "continue watching", e.g. after the player closed.
@@ -229,10 +233,20 @@ final class HomeModel {
 
     private func setContinue(_ items: [MediaItem]) {
         loaded[Self.continueTitle] = items
-        TopShelfBridge.publish(items: items)
         shelves.removeAll(where: \.isContinue)
         if !items.isEmpty {
             shelves.insert(Shelf(title: Self.continueTitle, items: items), at: 0)
+        }
+        publishTopShelf()
+    }
+
+    private func publishTopShelf() {
+        if let cont = loaded[Self.continueTitle], !cont.isEmpty {
+            TopShelfBridge.publish(items: cont, sectionTitle: Self.continueTitle)
+        } else if let popular = loaded[String(localized: "Популярные фильмы")], !popular.isEmpty {
+            TopShelfBridge.publish(items: popular, sectionTitle: String(localized: "Популярные фильмы"))
+        } else if let newest = loaded[Self.newestTitle], !newest.isEmpty {
+            TopShelfBridge.publish(items: newest, sectionTitle: newestSection.shelfTitle)
         }
     }
 }

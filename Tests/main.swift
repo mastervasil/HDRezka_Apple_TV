@@ -694,11 +694,12 @@ MainActor.assumeIsolated {
 
     precondition(TopShelfBridge.sanitizedAppGroup("$(TOPSHELF_APP_GROUP)") == nil)
     precondition(TopShelfBridge.sanitizedAppGroup("group.com.mrgsdev.hdrezkatv") == "group.com.mrgsdev.hdrezkatv")
-    let sampleItems = (1...8).map { i in
+    let sampleItems = (1...12).map { i in
         MediaItem(path: "/films/drama/\(1000 + i)-film-\(i).html", title: "Film \(i)", subtitle: "2026",
                   posterURL: URL(string: "https://static.hdrezka.ac/i/\(i).jpg"), kind: .film, badge: nil)
     }
-    let snap = TopShelfBridge.makeSnapshot(items: sampleItems, progressForPath: { $0.contains("1001") ? 0.42 : 0 })
+    let snap = TopShelfBridge.makeSnapshot(items: sampleItems, sectionTitle: "Продолжить просмотр", progressForPath: { $0.contains("1001") ? 0.42 : 0 })
+    precondition(snap.sectionTitle == "Продолжить просмотр")
     precondition(snap.items.count == TopShelfBridge.maxItems)
     let deepURL = TopShelfBridge.deepLinkURL(for: snap.items[0])!
     precondition(TopShelfBridge.mediaItem(from: deepURL)?.path == snap.items[0].path)

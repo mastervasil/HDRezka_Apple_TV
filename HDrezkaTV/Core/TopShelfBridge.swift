@@ -14,8 +14,15 @@ struct TopShelfSnapshot: Codable, Equatable {
         let updatedAt: Date
     }
 
+    let sectionTitle: String
     let items: [Item]
     let updatedAt: Date
+
+    init(sectionTitle: String = "Продолжить просмотр", items: [Item], updatedAt: Date) {
+        self.sectionTitle = sectionTitle
+        self.items = items
+        self.updatedAt = updatedAt
+    }
 }
 
 /// Optional Apple TV Top Shelf bridge.
@@ -23,8 +30,13 @@ struct TopShelfSnapshot: Codable, Equatable {
 /// Only activates when the build enables `TopShelfAppGroup` (paid Apple Developer account with
 /// App Groups capability). Free Personal Team / Sideloadly builds omit the entitlement and leave
 /// `TopShelfAppGroup` unset, in which case `publish` is a safe no-op.
+///
+/// On real tvOS hardware, the root of an App Group container is read-only; writable shared
+/// locations are `UserDefaults(suiteName:)` and `<container>/Library/Caches/`. We write to both
+/// so the Top Shelf extension always finds the snapshot immediately and survives cache eviction.
 enum TopShelfBridge {
-    static let maxItems = 6
+    static let maxItems = 10
+    static let storageKey = "topshelf.continue.v1"
     static let fileName = "topshelf-continue.json"
     static let urlScheme = "rezkatv"
 
@@ -44,9 +56,21 @@ enum TopShelfBridge {
         return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
     }
 
-    static var isEnabled: Bool { containerURL != nil }
+    static var cachesFileURL: URL? {
+        containerURL?
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Caches", isDirectory: true)
+            .appendingPathComponent(fileName)
+    }
 
-    static func makeSnapshot(items: [MediaItem], progressForPath: (String) -> Double, now: Date = Date()) -> TopShelfSnapshot {
+    static var isEnabled: Bool { appGroupIdentifier != nil && containerURL != nil }
+
+    static func makeSnapshot(
+        items: [MediaItem],
+        sectionTitle: String = "Продолжить просмотр",
+        progressForPath: (String) -> Double,
+        now: Date = Date()
+    ) -> TopShelfSnapshot {
         let capped = items.prefix(maxItems).map { item in
             TopShelfSnapshot.Item(
                 path: item.path,
@@ -57,20 +81,30 @@ enum TopShelfBridge {
                 updatedAt: now
             )
         }
-        return TopShelfSnapshot(items: capped, updatedAt: now)
+        return TopShelfSnapshot(sectionTitle: sectionTitle, items: capped, updatedAt: now)
     }
 
     @MainActor
-    static func publish(items: [MediaItem], progress: WatchProgressStore? = nil) {
-        guard let directory = containerURL else { return }
+    static func publish(
+        items: [MediaItem],
+        sectionTitle: String = String(localized: "Продолжить просмотр"),
+        progress: WatchProgressStore? = nil
+    ) {
+        guard let group = appGroupIdentifier else { return }
         let store = progress ?? .shared
-        let snapshot = makeSnapshot(items: items, progressForPath: { path in
+        let snapshot = makeSnapshot(items: items, sectionTitle: sectionTitle, progressForPath: { path in
             guard let postId = idFromPath(path) else { return 0 }
             return store.last(postId: postId)?.fraction ?? 0
         })
-        let url = directory.appendingPathComponent(fileName)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        try? data.write(to: url, options: .atomic)
+        if let defaults = UserDefaults(suiteName: group) {
+            defaults.set(data, forKey: storageKey)
+        }
+        if let fileURL = cachesFileURL {
+            let cachesDir = fileURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+            try? data.write(to: fileURL, options: .atomic)
+        }
         #if os(tvOS) && canImport(TVServices)
         TVTopShelfContentProvider.topShelfContentDidChange()
         #endif
