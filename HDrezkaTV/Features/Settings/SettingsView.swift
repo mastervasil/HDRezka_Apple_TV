@@ -3,7 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(AuthSession.self) private var auth
 
-    @State private var mirror = Mirror.current.absoluteString
+    @State private var mirror = Mirror.name(of: Mirror.current)
     @State private var mirrorStatus: String?
     @State private var foundMirrors: [URL] = []
     @State private var isSearchingMirrors = false
@@ -17,10 +17,16 @@ struct SettingsView: View {
     @AppStorage(PlaybackDiagnostics.key) private var diagnosticLogging = false
     @State private var cleared: Bool?
     @State private var quality = QualityPreference.current
+    @State private var language = AppLanguage.current
+    @State private var subtitleLook = SubtitleLook.shared
     @State private var confirmLogout = false
     @State private var showAbout = false
     @State private var parentalSheet: ParentalSheet.Mode?
     @State private var showsTour = false
+    @State private var release: UpdateCheck.Release?
+
+    /// The language the app runs in; another choice takes a relaunch.
+    private static let launchLanguage = AppLanguage.current
 
     static let mirrorHint = String(localized: "Напишите на mirror@hdrezka.org, чтобы узнать актуальное зеркало, и введите его сюда.")
 
@@ -29,14 +35,15 @@ struct SettingsView: View {
             Section("Аккаунт") {
                 LabeledContent("Статус", value: auth.isLoggedIn ? String(localized: "Вход выполнен") : String(localized: "Не выполнен вход"))
                 LabeledContent("Подписка", value: auth.isPremium ? "HDrezka Premium" : String(localized: "Обычный аккаунт"))
-                Button("Выйти из аккаунта", role: .destructive) { confirmLogout = true }
+                Button { confirmLogout = true } label: { DangerLabel("Выйти из аккаунта") }
             }
 
             Section {
-                TextField("https://rezka.fi", text: $mirror)
+                TextField("rezka.fi", text: $mirror)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .onChange(of: mirror) { _, value in mirror = Mirror.droppingHTTPS(value) }
                     .onSubmit(applyMirror)
                 Button("Применить зеркало", action: applyMirror)
                 Button {
@@ -65,17 +72,17 @@ struct SettingsView: View {
             }
 
             Section("Воспроизведение") {
-                Picker("Формат потока", selection: $streamFormat) {
-                    ForEach(StreamFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
+                ChoiceRow("Формат потока", selection: $streamFormat, of: StreamFormat.allCases, label: \.rawValue)
                 Toggle("Ограничить запрос буфера HLS до 25 с", isOn: $fixedBuffer)
                     .disabled(streamFormat != .hls)
                 Toggle("Показывать битрейт и скорость загрузки", isOn: $showStreamRates)
-                Picker("Качество по умолчанию", selection: $quality) {
-                    // «Лучшее» is kept as is in settings, so only its label is translated.
-                    ForEach(QualityPreference.options, id: \.self) { Text($0 == "Лучшее" ? String(localized: "Лучшее") : $0).tag($0) }
+                // «Лучшее» is kept as is in settings, so only its label is translated.
+                ChoiceRow("Качество по умолчанию", selection: $quality, of: QualityPreference.options) {
+                    $0 == "Лучшее" ? String(localized: "Лучшее") : $0
                 }
                 .onChange(of: quality) { _, value in QualityPreference.current = value }
+                ChoiceRow("Размер субтитров", selection: $subtitleLook.size, of: SubtitleLook.Size.allCases, label: \.title)
+                ChoiceRow("Фон субтитров", selection: $subtitleLook.backdrop, of: SubtitleLook.Backdrop.allCases, label: \.title)
             }
 
             Section {
@@ -89,6 +96,20 @@ struct SettingsView: View {
                 Text("Экспериментальные функции плеера")
             } footer: {
                 Text("Если видео не готово за 4 секунды, плеер может открыть второй адрес. Это увеличивает расход трафика. Для резерва во время просмотра нужны HLS и автовосстановление.")
+            }
+
+            Section {
+                ChoiceRow("Язык", selection: $language, of: AppLanguage.allCases, label: \.title)
+                    .onChange(of: language) { _, value in AppLanguage.current = value }
+                if language != Self.launchLanguage {
+                    Button("Закрыть REZKA", action: closeApp)
+                }
+            } header: {
+                Text("Интерфейс")
+            } footer: {
+                Text(language == Self.launchLanguage
+                    ? "Названия и описания приходят с сайта и остаются на русском."
+                    : "Язык сменится, когда вы откроете REZKA снова.")
             }
 
             Section("Диагностика плеера") {
@@ -105,14 +126,15 @@ struct SettingsView: View {
 
             Section {
                 Button("Знакомство с REZKA") { showsTour = true }
+                Button(action: checkForUpdate) { ValueLabel("Обновления", updateStatus) }
                 Button("О приложении") { showAbout = true }
             }
         }
-        .navigationTitle("Настройки")
         .fullScreenCover(item: $parentalSheet) { mode in
             ParentalSheet(mode: mode)
         }
         .fullScreenCover(isPresented: $showsTour) { OnboardingView() }
+        .sheet(item: $release) { UpdateView(release: $0) }
         .confirmationDialog("Выйти из аккаунта?", isPresented: $confirmLogout) {
             Button("Выйти", role: .destructive) { Task { await auth.logout() } }
         }
@@ -120,6 +142,28 @@ struct SettingsView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(aboutText)
+        }
+    }
+
+    private var updateStatus: String {
+        switch UpdateCheck.shared.state {
+        case .idle: String(localized: "Проверить")
+        case .checking: String(localized: "Проверяем…")
+        case .upToDate: String(localized: "У вас последняя версия")
+        case .failed: String(localized: "Не удалось проверить")
+        case let .available(release): String(localized: "Вышла \(release.version)")
+        }
+    }
+
+    /// Opens the version already found, else looks for one.
+    private func checkForUpdate() {
+        if case let .available(found) = UpdateCheck.shared.state {
+            release = found
+            return
+        }
+        Task {
+            await UpdateCheck.shared.check()
+            if case let .available(found) = UpdateCheck.shared.state { release = found }
         }
     }
 
@@ -136,6 +180,14 @@ struct SettingsView: View {
         ].joined(separator: "\n")
     }
 
+    /// tvOS has no way for an app to relaunch itself, so this only closes it, with everything saved.
+    private func closeApp() {
+        CookieVault.save()
+        WatchProgressStore.shared.persist()
+        WatchStats.shared.persist()
+        exit(0)
+    }
+
     private func applyMirror() {
         guard let url = Mirror.normalize(mirror) else {
             mirrorStatus = String(localized: "Некорректный адрес")
@@ -146,8 +198,8 @@ struct SettingsView: View {
 
     private func apply(_ url: URL) {
         Mirror.current = url
-        mirror = url.absoluteString
-        mirrorStatus = String(localized: "Сохранено: \(url.host() ?? url.absoluteString)")
+        mirror = Mirror.name(of: url)
+        mirrorStatus = String(localized: "Сохранено: \(mirror)")
         auth.refresh()
     }
 
@@ -164,5 +216,82 @@ struct SettingsView: View {
         } else {
             mirrorStatus = String(localized: "Текущее зеркало не отвечает. Выберите одно из найденных.")
         }
+    }
+}
+
+/// The label of a button that shows a setting's value, in the colours of the rows that open a page.
+private struct ValueLabel: View {
+    let title: LocalizedStringKey
+    let value: String
+
+    init(_ title: LocalizedStringKey, _ value: String) {
+        self.title = title
+        self.value = value
+    }
+
+    var body: some View {
+        LabeledContent {
+            Text(value).foregroundStyle(.secondary)
+        } label: {
+            Text(title).foregroundStyle(Color.primary)
+        }
+    }
+}
+
+/// A setting with a page of its own to pick from. The page of a `Picker` has nothing over its rows, so
+/// the first of them lay under the name of the section, blurred.
+private struct ChoiceRow<Value: Hashable>: View {
+    let title: LocalizedStringKey
+    @Binding var selection: Value
+    let values: [Value]
+    let label: (Value) -> String
+
+    init(_ title: LocalizedStringKey, selection: Binding<Value>, of values: [Value], label: @escaping (Value) -> String) {
+        self.title = title
+        _selection = selection
+        self.values = values
+        self.label = label
+    }
+
+    var body: some View {
+        NavigationLink {
+            ChoicePage(title: title, selection: $selection, values: values, label: label)
+        } label: {
+            LabeledContent(title, value: label(selection))
+        }
+    }
+}
+
+private struct ChoicePage<Value: Hashable>: View {
+    let title: LocalizedStringKey
+    @Binding var selection: Value
+    let values: [Value]
+    let label: (Value) -> String
+
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focused: Value?
+
+    var body: some View {
+        Form {
+            Section(title) {
+                ForEach(values, id: \.self) { value in
+                    Button {
+                        selection = value
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text(label(value))
+                            Spacer()
+                            if value == selection { Image(systemName: "checkmark") }
+                        }
+                        .foregroundStyle(Color.primary)
+                    }
+                    .focused($focused, equals: value)
+                }
+            }
+        }
+        .defaultFocus($focused, selection)
+        // Below the name of the section in the corner.
+        .safeAreaPadding(.top, 60)
     }
 }

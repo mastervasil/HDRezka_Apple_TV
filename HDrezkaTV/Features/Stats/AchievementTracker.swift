@@ -23,6 +23,8 @@ final class AchievementTracker {
     private(set) var progress: [String: Progress] = [:]
 
     private var ledger: Ledger
+    /// The sizes of the bookmark folders last counted: while they stay the same, so does the count.
+    @ObservationIgnored private var countedFolders: [String: Int?]?
     /// Nothing was kept before: what is already known counts without a banner for each.
     @ObservationIgnored private let isFirstRun: Bool
     @ObservationIgnored private var isStarted = false
@@ -192,9 +194,26 @@ final class AchievementTracker {
         evaluate(announce: true)
     }
 
-    /// The bookmark folders have loaded with their sizes.
-    func noteBookmarks(total: Int) {
+    /// The bookmark folders have loaded with their sizes. A title can be in several of them, so sizes
+    /// don't add up: short of ten in one folder, the titles themselves are counted, each once.
+    func noteBookmarks(in folders: [BookmarkFolder]) async {
         start()
+        let sizes = Dictionary(folders.map { ($0.id, $0.count) }, uniquingKeysWith: { first, _ in first })
+        guard earned["collector"] == nil, sizes != countedFolders else { return }
+        countedFolders = sizes
+        let filled = folders.filter { $0.count != 0 }
+        var total = filled.compactMap(\.count).max() ?? 0
+        if filled.count > 1, total < 10 {
+            var ids = Set<String>()
+            for folder in filled where ids.count < 10 {
+                guard let page = try? await RezkaClient.shared.bookmarks(folder: folder.id) else {
+                    countedFolders = nil
+                    return
+                }
+                ids.formUnion(page.items.compactMap { RezkaParser.idFromPath($0.path) })
+            }
+            total = ids.count
+        }
         guard total != ledger.bookmarks else { return }
         ledger.bookmarks = total
         save()

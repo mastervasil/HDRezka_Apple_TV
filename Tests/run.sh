@@ -7,9 +7,9 @@ trap 'rm -f "$build/decoder" "$build/playback" "$build/lists"; rmdir "$build"' E
 xcrun swiftc -enable-bare-slash-regex HDrezkaTV/Models/Models.swift \
     HDrezkaTV/Parsing/StreamDecoder.swift Tests/StreamDecoderTests.swift -o "$build/decoder"
 "$build/decoder"
-xcrun swiftc -enable-bare-slash-regex HDrezkaTV/Models/Models.swift HDrezkaTV/Core/{PlaybackPreferences,WatchProgressStore}.swift \
-    HDrezkaTV/Parsing/StreamDecoder.swift \
-    HDrezkaTV/Features/Player/{PlaybackDiagnostics,PlaybackRecovery,BufferReserve,PlaybackInfo,StartupRace}.swift \
+xcrun swiftc -enable-bare-slash-regex HDrezkaTV/Models/{Models,SeriesUpdate}.swift HDrezkaTV/Core/{PlaybackPreferences,WatchProgressStore,TopShelfBridge}.swift \
+    HDrezkaTV/Parsing/{WebVTT,StreamDecoder}.swift \
+    HDrezkaTV/Features/Player/{PlaybackDiagnostics,PlaybackRecovery,BufferReserve,PlaybackInfo,StartupRace,SubtitleLook}.swift \
     Tests/main.swift -o "$build/playback"
 "$build/playback"
 xcrun swiftc -enable-bare-slash-regex HDrezkaTV/Models/Models.swift HDrezkaTV/Core/{PlaybackPreferences,WatchProgressStore}.swift \

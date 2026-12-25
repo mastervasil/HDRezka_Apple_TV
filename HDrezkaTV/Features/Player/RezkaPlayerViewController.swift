@@ -7,9 +7,12 @@ struct PlaybackRequest {
     let title: String
     let posterURL: URL?
     let favs: String
-    let translator: Translator
+    /// The dub that plays; the player changes it when another is picked there.
+    var translator: Translator
+    /// Every dub of the title, for the player's own menu.
+    var translators: [Translator] = []
     /// All seasons for this translator; used for "next episode".
-    let seasons: [Season]
+    var seasons: [Season]
     var seasonId: String?
     var episodeId: String?
     /// nil resumes from the saved position, 0 starts over.
@@ -24,9 +27,18 @@ struct PlaybackRequest {
 
 enum PlayerPresenter {
     @MainActor
-    static var currentPlayer: RezkaPlayerViewController? {
+    private static var root: UIViewController? {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
-        var cursor = (windows.first { $0.isKeyWindow } ?? windows.first)?.rootViewController
+        return (windows.first { $0.isKeyWindow } ?? windows.first)?.rootViewController
+    }
+
+    /// Whether the player, a sheet or an alert is open over the app.
+    @MainActor
+    static var isCovered: Bool { root?.presentedViewController != nil }
+
+    @MainActor
+    static var currentPlayer: RezkaPlayerViewController? {
+        var cursor = root
         var found: RezkaPlayerViewController?
         while let current = cursor {
             if let playerVC = current as? RezkaPlayerViewController { found = playerVC }
@@ -57,6 +69,15 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var quality: StreamQuality?
     private var subtitle: SubtitleTrack?
     private var cues: [SubtitleCue] = []
+    private var secondSubtitle: SubtitleTrack?
+    private var secondCues: [SubtitleCue] = []
+    private var subtitleTracks: [SubtitleTrack] = []
+    private var subtitlesByDub: [Translator: [SubtitleTrack]] = [:]
+    private var cuesByFile: [URL: Task<[SubtitleCue]?, Never>] = [:]
+    private var linesByFile: [URL: Int] = [:]
+    private var unreadFiles: Set<URL> = []
+    private var dubsBehind: Set<Translator> = []
+    private var isLookingForSubtitles = false
     /// Kept for the whole player session, across quality switches and episodes.
     private var speed: Float = 1
 
@@ -112,6 +133,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private static let speedOptions: [Float] = [1, 1.25, 1.5, 1.75, 2]
 
     private let subtitleView = SubtitleView()
+    private let topSubtitleView = SubtitleView()
     private let spinner = UIActivityIndicatorView(style: .large)
 
     private var timeObserver: Any?
@@ -123,12 +145,25 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var displayedEnd: String?
     private var loadTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
+    private var secondSubtitleTask: Task<Void, Never>?
+    private var moreSubtitlesTask: Task<Void, Never>?
+    private var translatorTask: Task<Void, Never>?
     private var remoteSaveTask: Task<Void, Never>?
     private var errorTask: Task<Void, Never>?
+    /// The dub the player was opened with: the title's page hears of another one when it closes.
+    private let openedWith: Translator
+    /// Dubs found to lack the episode that plays, by id; greyed out in the menu.
+    private var translatorsWithoutEpisode: Set<String> = []
     /// The place the current load was asked for; nil resumes from the saved position.
     private var loadStart: Double?
 
     private var pendingSeek: Double?
+    /// False while the next episode loads: the video on screen is still the last one's then, and its
+    /// time must not be saved as the new one's.
+    private var playsRequested = false
+    /// Where the subtitles sit: low over the picture, or above the timeline while it is on screen.
+    private var subtitleAtBottom: NSLayoutConstraint?
+    private var subtitleAboveControls: NSLayoutConstraint?
     private var bufferedSeek = BufferedSeekRecovery()
     private var userRestart = false
     private var sourceIndex = 0
@@ -145,6 +180,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
     init(request: PlaybackRequest) {
         self.request = request
+        self.openedWith = request.translator
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -196,6 +232,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         // Only called when opening a title or changing episodes, never for a stream repair.
         episodePlayback = EpisodePlayback()
         userRestart = false
+        playsRequested = false
         cancelStartup()
         trimRelay()
         loadStart = startAt
@@ -203,13 +240,14 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         displayedEnd = nil
         errorTask?.cancel()
         loadTask?.cancel()
+        translatorTask?.cancel()
+        translatorsWithoutEpisode = []
+        resetSubtitlesForNewItem()
         resetFrozenVideoRecovery()
         stall.reset()
         lastTickTime = nil
         displayedBufferSeconds = nil
         spinner.startAnimating()
-        cues = []
-        subtitleView.text = nil
         rebuildMenus()
 
         loadTask = Task { [weak self] in
@@ -237,7 +275,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                     report(startAt == 0 ? .menuRestart : position > 0 ? .menuResume : .menuNoPosition,
                            target: position)
                 }
-                restoreSubtitle()
+                showSubtitles(of: stream)
                 rebuildMenus()
             } catch is CancellationError {
             } catch {
@@ -263,6 +301,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         didEnd = false
         displayedRates = PlaybackRates()
         self.quality = quality
+        playsRequested = true
         if !fastStartup {
             sourceIndex = source ?? 0
         } else if let source, !recovering {
@@ -390,6 +429,12 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                               willTransitionToVisibilityOfTransportBar visible: Bool,
                               with coordinator: AVPlayerViewControllerAnimationCoordinator) {
         if !isTornDown { report(visible ? .barShown : .barHidden) }
+        coordinator.addCoordinatedAnimations({ [weak self] in
+            guard let self else { return }
+            (visible ? subtitleAtBottom : subtitleAboveControls)?.isActive = false
+            (visible ? subtitleAboveControls : subtitleAtBottom)?.isActive = true
+            contentOverlayView?.layoutIfNeeded()
+        })
     }
 
     // MARK: Slow initial open
@@ -551,7 +596,12 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                 return
             }
             spinner.stopAnimating()
-            if let pendingSeek { seekOnOpen(item, to: pendingSeek) }
+            if stream != nil { updateSubtitleTracks() }
+            if let pendingSeek {
+                let clamped = SubtitleCatalog.clampedSeekTarget(pendingSeek, duration: currentDuration)
+                self.pendingSeek = clamped > 1 ? clamped : nil
+                if let target = self.pendingSeek { seekOnOpen(item, to: target) }
+            }
         case .failed:
             report(.failed, error: (item.error as NSError?)?.code)
             if startup != nil {
@@ -614,7 +664,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         // While it opens or recovers the end stays as it was: the video is of the same length.
         if isPreviewClip {
             endTime.reset()
-        } else if valid {
+        } else if valid, playsRequested {
             endTime.update(now: Date(), position: position, duration: currentDuration, speed: Double(speed))
         }
         let end = endTime.label
@@ -652,7 +702,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
         if let stream {
             let qualities = stream.qualities.sorted { $0.rank > $1.rank }.map { option in
-                UIAction(title: option.isPremium ? "\(option.label) ★ Premium" : option.label, state: option == quality ? .on : .off) { [weak self] _ in
+                // Without Premium it would play only a teaser, and be the quality of every video after it.
+                let isLocked = option.isPremium && !AuthSession.shared.isPremium && option != quality
+                return UIAction(title: option.isPremium ? "\(option.label) ★ Premium" : option.label,
+                                attributes: isLocked ? .disabled : [], state: option == quality ? .on : .off) { [weak self] _ in
                     self?.switchQuality(option)
                 }
             }
@@ -668,16 +721,12 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             }
             items.append(UIMenu(title: String(localized: "Качество"), image: UIImage(systemName: "slider.horizontal.3"), options: .singleSelection, children: qualities))
 
-            if !stream.subtitles.isEmpty {
-                var tracks = [UIAction(title: String(localized: "Выключены"), state: subtitle == nil ? .on : .off) { [weak self] _ in
-                    self?.selectSubtitle(nil)
-                }]
-                tracks += stream.subtitles.map { track in
-                    UIAction(title: track.label, state: track == subtitle ? .on : .off) { [weak self] _ in
-                        self?.selectSubtitle(track)
-                    }
-                }
-                items.append(UIMenu(title: String(localized: "Субтитры"), image: UIImage(systemName: "captions.bubble"), options: .singleSelection, children: tracks))
+            if request.translators.count > 1 {
+                items.append(UIMenu(title: String(localized: "Озвучка"), image: UIImage(systemName: "person.wave.2"), options: .singleSelection, children: request.translators.map(dubAction)))
+            }
+
+            if !subtitleTracks.isEmpty || !stream.subtitles.isEmpty {
+                items.append(subtitlesMenu())
             }
         }
 
@@ -730,28 +779,441 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         rate == 1 ? String(localized: "Обычная") : rate.formatted() + "×"
     }
 
+    // MARK: Dubs
+
+    /// A dub in the menu, greyed out when it can't play this episode here.
+    private func dubAction(_ translator: Translator) -> UIAction {
+        let isCurrent = translator == request.translator
+        let lacksEpisode = translatorsWithoutEpisode.contains(translator.id)
+        let isLocked = translator.isPremium && !AuthSession.shared.isPremium
+        let title = lacksEpisode ? String(localized: "Нет этой серии · \(translator.name)")
+            : translator.isPremium ? "★ Premium · \(translator.name)" : translator.name
+        return UIAction(title: title, attributes: !isCurrent && (lacksEpisode || isLocked) ? .disabled : [], state: isCurrent ? .on : .off) { [weak self] _ in
+            self?.switchTranslator(translator)
+        }
+    }
+
+    private func switchTranslator(_ translator: Translator) {
+        translatorTask?.cancel()
+        guard translator != request.translator, stream != nil, !isTornDown else {
+            spinner.stopAnimating()
+            return
+        }
+        spinner.startAnimating()
+        let currentRequest = request
+        translatorTask = Task { [weak self] in
+            do {
+                var seasons = currentRequest.seasons
+                if let seasonId = currentRequest.seasonId, let episodeId = currentRequest.episodeId {
+                    seasons = try await RezkaClient.shared.seasons(postId: currentRequest.postId, translatorId: translator.id, favs: currentRequest.favs)
+                    try Task.checkCancellation()
+                    guard seasons.contains(where: { $0.id == seasonId && $0.episodes.contains { $0.id == episodeId } }) else {
+                        self?.translatorsWithoutEpisode.insert(translator.id)
+                        self?.keepDub(String(localized: "В озвучке «\(translator.name)» нет этой серии"))
+                        return
+                    }
+                }
+                let format = StreamFormat.current
+                let stream = try await RezkaClient.shared.stream(
+                    postId: currentRequest.postId,
+                    translator: translator,
+                    seasonId: currentRequest.seasonId,
+                    episodeId: currentRequest.episodeId,
+                    favs: currentRequest.favs,
+                    format: format
+                )
+                try Task.checkCancellation()
+                guard let self, !isTornDown else { return }
+                guard let quality = stream.qualities.first(where: { $0.label == self.quality?.label && (!$0.isPremium || AuthSession.shared.isPremium) })
+                    ?? QualityPreference.pick(from: stream.qualities, allowPremium: AuthSession.shared.isPremium)
+                else { throw RezkaError.noStreams }
+
+                let position = pendingSeek ?? pausedResume.target ?? currentPosition
+                recordProgress(force: true)
+                resetFrozenVideoRecovery()
+                self.request.translator = translator
+                self.request.seasons = seasons
+                self.stream = stream
+                requestedHLS = format == .hls
+                fallbackRecovery = FallbackRecovery()
+                play(quality, at: position)
+                showSubtitles(of: stream)
+                rebuildMenus()
+            } catch where error.isCancellation {
+            } catch {
+                AuthSession.shared.handle(error)
+                self?.keepDub(String(localized: "Не удалось включить озвучку «\(translator.name)»"), error.localizedDescription)
+            }
+        }
+    }
+
+    private func keepDub(_ title: String, _ message: String? = nil) {
+        spinner.stopAnimating()
+        rebuildMenus()
+        showNote(title, message)
+    }
+
+    private func showNote(_ title: String, _ message: String?) {
+        Task { [weak self] in
+            for _ in 0..<10 where self?.presentedViewController != nil {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            guard let self, !isTornDown, presentedViewController == nil else { return }
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: String(localized: "Понятно"), style: .cancel))
+            present(alert, animated: true)
+        }
+    }
+
     // MARK: Subtitles
 
+    private var subtitleShiftKey: String {
+        "\(request.postId)|\(request.translator.id)"
+    }
+
+    private var subtitleShift: Double {
+        SubtitleLook.shared.shift(for: subtitleShiftKey)
+    }
+
+    private var subtitleSources: [Translator] {
+        request.translators.filter {
+            $0.isDirector == request.translator.isDirector && (!$0.isPremium || AuthSession.shared.isPremium)
+        }
+    }
+
+    private var originalTranslator: Translator? {
+        let subtitled = subtitleSources.filter(\.hasSubtitles)
+        return subtitled.first { $0.name.localizedCaseInsensitiveContains("оригинал") } ?? subtitled.first
+    }
+
+    private var otherSubtitleSources: [Translator] {
+        let original = originalTranslator
+        return (subtitleSources.filter { $0 == original } + subtitleSources.filter { $0 != original })
+            .filter { $0 != request.translator }
+    }
+
+    private func resetSubtitlesForNewItem() {
+        subtitleTask?.cancel()
+        secondSubtitleTask?.cancel()
+        moreSubtitlesTask?.cancel()
+        isLookingForSubtitles = false
+        subtitle = nil
+        secondSubtitle = nil
+        subtitleTracks = []
+        subtitlesByDub = [:]
+        cuesByFile = [:]
+        linesByFile = [:]
+        unreadFiles = []
+        dubsBehind = []
+        cues = []
+        secondCues = []
+        subtitleView.text = nil
+        topSubtitleView.text = nil
+    }
+
+    private func subtitlesMenu() -> UIMenu {
+        let tracks = subtitleTracks.isEmpty ? (stream?.subtitles ?? []) : subtitleTracks
+        var primaryActions: [UIMenuElement] = [
+            UIAction(title: String(localized: "Выключены"), state: subtitle == nil ? .on : .off) { [weak self] _ in
+                self?.selectSubtitle(nil)
+            }
+        ]
+        primaryActions += tracks.map { track in
+            UIAction(title: track.title, state: track == subtitle ? .on : .off) { [weak self] _ in
+                self?.selectSubtitle(track)
+            }
+        }
+        let primarySection = UIMenu(options: [.displayInline, .singleSelection], children: primaryActions)
+
+        var children: [UIMenuElement] = [primarySection]
+
+        let secondEligible = SubtitleCatalog.secondTracks(in: tracks, primary: subtitle)
+        if !secondEligible.isEmpty {
+            var secondActions = [
+                UIAction(title: String(localized: "Выключены"), state: secondSubtitle == nil ? .on : .off) { [weak self] _ in
+                    self?.selectSecondSubtitle(nil)
+                }
+            ]
+            secondActions += secondEligible.map { track in
+                UIAction(title: track.title, state: track == secondSubtitle ? .on : .off) { [weak self] _ in
+                    self?.selectSecondSubtitle(track)
+                }
+            }
+            children.append(UIMenu(
+                title: String(localized: "Вторые субтитры, сверху"),
+                image: UIImage(systemName: "captions.bubble"),
+                options: .singleSelection,
+                children: secondActions
+            ))
+        }
+
+        let sizeMenu = UIMenu(
+            title: String(localized: "Размер"),
+            options: .singleSelection,
+            children: SubtitleLook.Size.allCases.map { size in
+                UIAction(title: size.title, state: SubtitleLook.shared.size == size ? .on : .off) { [weak self] _ in
+                    SubtitleLook.shared.size = size
+                    self?.refreshSubtitleStyle()
+                }
+            }
+        )
+        let backdropMenu = UIMenu(
+            title: String(localized: "Фон"),
+            options: .singleSelection,
+            children: SubtitleLook.Backdrop.allCases.map { backdrop in
+                UIAction(title: backdrop.title, state: SubtitleLook.shared.backdrop == backdrop ? .on : .off) { [weak self] _ in
+                    SubtitleLook.shared.backdrop = backdrop
+                    self?.refreshSubtitleStyle()
+                }
+            }
+        )
+        let shift = subtitleShift
+        let step = SubtitleLook.number(SubtitleLook.shiftStep)
+        let shiftMenu = UIMenu(
+            title: SubtitleLook.shiftMenuTitle(shift),
+            children: [
+                UIAction(title: String(localized: "Без сдвига"), state: shift == 0 ? .on : .off) { [weak self] _ in
+                    self?.setSubtitleShift(0)
+                },
+                UIAction(title: String(localized: "Раньше на \(step) с")) { [weak self] _ in
+                    guard let self else { return }
+                    self.setSubtitleShift(self.subtitleShift - SubtitleLook.shiftStep)
+                },
+                UIAction(title: String(localized: "Позже на \(step) с")) { [weak self] _ in
+                    guard let self else { return }
+                    self.setSubtitleShift(self.subtitleShift + SubtitleLook.shiftStep)
+                },
+            ]
+        )
+        children.append(UIMenu(
+            title: String(localized: "Вид и сдвиг"),
+            image: UIImage(systemName: "textformat.size"),
+            children: [sizeMenu, backdropMenu, shiftMenu]
+        ))
+
+        return UIMenu(title: String(localized: "Субтитры"), image: UIImage(systemName: "captions.bubble"), children: children)
+    }
+
+    private func refreshSubtitleStyle() {
+        subtitleView.refreshStyle()
+        topSubtitleView.refreshStyle()
+        rebuildMenus()
+    }
+
+    private func setSubtitleShift(_ seconds: Double) {
+        SubtitleLook.shared.setShift(seconds, for: subtitleShiftKey)
+        refreshSubtitleText(at: currentPosition)
+        rebuildMenus()
+    }
+
+    private func showSubtitles(of stream: StreamInfo) {
+        moreSubtitlesTask?.cancel()
+        let dub = request.translator
+        if subtitlesByDub[dub]?.map(\.label) != stream.subtitles.map(\.label) {
+            subtitlesByDub[dub] = stream.subtitles
+        }
+        isLookingForSubtitles = otherSubtitleSources.contains(where: isWorthAsking)
+        updateSubtitleTracks()
+        moreSubtitlesTask = Task { [weak self] in await self?.gatherSubtitles() }
+    }
+
+    private func gatherSubtitles() async {
+        await askOtherDubs()
+        guard !Task.isCancelled else { return }
+        isLookingForSubtitles = false
+        restoreSubtitle()
+        rebuildMenus()
+    }
+
+    private func askOtherDubs() async {
+        let current = request.translator
+        let original = originalTranslator
+        var failures = 0
+        if let original, original != current, await !loadSubtitles(of: original) { failures = 1 }
+        guard !Task.isCancelled else { return }
+        updateSubtitleTracks()
+        async let own: Void = tellForced(of: current)
+
+        while currentDuration <= 0 {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, !isTornDown else { return }
+        }
+        for dub in otherSubtitleSources where dub != original {
+            if failures < 2, isWorthAsking(dub) {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, !isTornDown else { return }
+                failures = await loadSubtitles(of: dub) ? 0 : failures + 1
+            }
+            await tellForced(of: dub)
+            guard !Task.isCancelled, !isTornDown else { return }
+        }
+        await own
+    }
+
+    private func isWorthAsking(_ dub: Translator) -> Bool {
+        guard subtitlesByDub[dub] == nil else { return false }
+        return dub == originalTranslator || (!dubsBehind.contains(dub) && !translatorsWithoutEpisode.contains(dub.id))
+    }
+
+    private func loadSubtitles(of dub: Translator) async -> Bool {
+        guard subtitlesByDub[dub] == nil else { return true }
+        let currentRequest = request
+        do {
+            let tracks = try await RezkaClient.shared.stream(
+                postId: currentRequest.postId,
+                translator: dub,
+                seasonId: currentRequest.seasonId,
+                episodeId: currentRequest.episodeId,
+                favs: currentRequest.favs,
+                format: StreamFormat.current
+            ).subtitles
+            guard !Task.isCancelled else { return false }
+            subtitlesByDub[dub] = tracks
+            return true
+        } catch {
+            guard !Task.isCancelled else { return false }
+            switch error as? RezkaError {
+            case .noStreams, .site:
+                subtitlesByDub[dub] = []
+                dubsBehind.insert(dub)
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private func tellForced(of dub: Translator) async {
+        let original = originalTranslator.flatMap { subtitlesByDub[$0] } ?? []
+        for track in subtitlesByDub[dub] ?? [] where dub != originalTranslator {
+            if linesByFile[track.url] == nil {
+                if dub != request.translator, subtitleTracks.filter({ $0.label == track.label }).count > 1 { continue }
+                guard !unreadFiles.contains(track.url), await readCues(from: track.url) != nil else { continue }
+                guard !Task.isCancelled else { return }
+            }
+            let whole = original.first { $0.label == track.label } ?? original.first
+            if let whole, linesByFile[whole.url] == nil, !unreadFiles.contains(whole.url) {
+                _ = await readCues(from: whole.url)
+            }
+            guard !Task.isCancelled else { return }
+        }
+        guard !Task.isCancelled else { return }
+        updateSubtitleTracks()
+    }
+
+    private func updateSubtitleTracks() {
+        let tracks = SubtitleCatalog.mergedTracks(
+            current: request.translator,
+            original: originalTranslator,
+            translators: request.translators.isEmpty ? [request.translator] : request.translators,
+            otherSources: otherSubtitleSources,
+            subtitlesByDub: subtitlesByDub,
+            linesByFile: linesByFile,
+            unreadFiles: unreadFiles,
+            duration: currentDuration
+        )
+        let changed = tracks != subtitleTracks
+        if changed { subtitleTracks = tracks }
+        restoreSubtitle()
+        if changed { rebuildMenus() }
+    }
+
+    private func readCues(from file: URL) async -> [SubtitleCue]? {
+        if let reading = cuesByFile[file] { return await reading.value }
+        let reading = Task { [weak self] () -> [SubtitleCue]? in
+            let cues = (try? await RezkaClient.shared.downloadText(file)).map(WebVTT.parse)
+            if let self, cuesByFile[file] != nil {
+                linesByFile[file] = cues?.count
+                if cues == nil {
+                    cuesByFile[file] = nil
+                    unreadFiles.insert(file)
+                } else {
+                    unreadFiles.remove(file)
+                }
+            }
+            return cues
+        }
+        cuesByFile[file] = reading
+        return await reading.value
+    }
+
     private func restoreSubtitle() {
-        let track = SubtitlePreference.current.flatMap { label in stream?.subtitles.first { $0.label == label } }
-        selectSubtitle(track, remember: false)
+        let tracks = subtitleTracks.isEmpty ? (stream?.subtitles ?? []) : subtitleTracks
+        let track = SubtitlePreference.current.flatMap { choice in
+            tracks.first { $0.id == choice }
+                ?? tracks.first { $0.label == choice }
+                ?? (request.translator == originalTranslator && isLookingForSubtitles ? nil : subtitlesByDub[request.translator]?.first { $0.forced.id == choice })
+        }
+        if let track, track.url == subtitle?.url, !cues.isEmpty || unreadFiles.contains(track.url) {
+            if track != subtitle { subtitle = track }
+        } else {
+            selectSubtitle(track, remember: false)
+        }
+
+        let secondEligible = SubtitleCatalog.secondTracks(in: tracks, primary: subtitle)
+        let second = SubtitlePreference.secondCurrent.flatMap { choice in
+            secondEligible.first { $0.id == choice } ?? secondEligible.first { $0.label == choice }
+        }
+        if let second, second == secondSubtitle, !secondCues.isEmpty || unreadFiles.contains(second.url) {
+            // Keep active second cues.
+        } else {
+            selectSecondSubtitle(second, remember: false)
+        }
+        refreshSubtitleText(at: currentPosition)
     }
 
     private func selectSubtitle(_ track: SubtitleTrack?, remember: Bool = true) {
+        if remember, let track, let top = secondSubtitle, track.label == top.label {
+            let previousPrimary = subtitle
+            subtitle = track
+            cues = secondCues
+            SubtitlePreference.current = track.id
+            if let previousPrimary, !previousPrimary.isForced {
+                selectSecondSubtitle(previousPrimary, remember: true)
+            } else {
+                selectSecondSubtitle(nil, remember: true)
+            }
+            refreshSubtitleText(at: currentPosition)
+            rebuildMenus()
+            return
+        }
         subtitle = track
         cues = []
         subtitleView.text = nil
-        if remember { SubtitlePreference.current = track?.label }
+        if remember { SubtitlePreference.current = track?.id }
         rebuildMenus()
 
         subtitleTask?.cancel()
         guard let track else { return }
         subtitleTask = Task { [weak self] in
-            guard let text = try? await RezkaClient.shared.downloadText(track.url) else { return }
-            let cues = WebVTT.parse(text)
-            guard let self, !Task.isCancelled, subtitle == track else { return }
+            guard let self, let cues = await readCues(from: track.url) else { return }
+            guard !Task.isCancelled, subtitle == track else { return }
             self.cues = cues
+            self.refreshSubtitleText(at: self.currentPosition)
         }
+    }
+
+    private func selectSecondSubtitle(_ track: SubtitleTrack?, remember: Bool = true) {
+        secondSubtitle = track
+        secondCues = []
+        topSubtitleView.text = nil
+        if remember { SubtitlePreference.secondCurrent = track?.id }
+        rebuildMenus()
+
+        secondSubtitleTask?.cancel()
+        guard let track else { return }
+        secondSubtitleTask = Task { [weak self] in
+            guard let self, let cues = await readCues(from: track.url) else { return }
+            guard !Task.isCancelled, secondSubtitle == track else { return }
+            self.secondCues = cues
+            self.refreshSubtitleText(at: self.currentPosition)
+        }
+    }
+
+    private func refreshSubtitleText(at time: Double) {
+        let shifted = time - subtitleShift
+        subtitleView.text = cues.isEmpty ? nil : WebVTT.text(at: shifted, in: cues)
+        topSubtitleView.text = secondCues.isEmpty ? nil : WebVTT.text(at: shifted, in: secondCues)
     }
 
     private func setUpOverlay() {
@@ -759,16 +1221,25 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
         subtitleView.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(subtitleView)
+        topSubtitleView.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(topSubtitleView)
 
         spinner.color = .white
         spinner.hidesWhenStopped = true
         spinner.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(spinner)
 
+        let atBottom = subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -90)
+        subtitleAtBottom = atBottom
+        subtitleAboveControls = subtitleView.bottomAnchor.constraint(equalTo: unobscuredContentGuide.bottomAnchor, constant: -30)
+
         NSLayoutConstraint.activate([
             subtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             subtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
-            subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -90),
+            atBottom,
+            topSubtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
+            topSubtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
+            topSubtitleView.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 60),
             spinner.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: overlay.centerYAnchor),
         ])
@@ -796,7 +1267,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                 self.examineReserve()
             }
         }
-        if !cues.isEmpty { subtitleView.text = WebVTT.text(at: time, in: cues) }
+        refreshSubtitleText(at: time)
         if Date().timeIntervalSince(lastLocalSave) > 5 { recordProgress() }
         countWatched(upTo: time)
         recoverFrozenVideoIfNeeded(at: time)
@@ -1665,7 +2136,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     /// Adds the video that played since the last tick to «Итоги»; a jump or a pause adds nothing.
     private func countWatched(upTo time: Double) {
         defer { lastTickTime = time }
-        guard let player, let last = lastTickTime, player.timeControlStatus == .playing, pendingSeek == nil, !isPreviewClip else { return }
+        guard playsRequested, let player, let last = lastTickTime, player.timeControlStatus == .playing, pendingSeek == nil, !isPreviewClip else { return }
         let played = time - last
         guard played > 0, played < 1.5 * Double(max(player.rate, 1)) else { return }
         let known = WatchStats.shared.titles[request.postId]
@@ -1707,7 +2178,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             }
         }
         let duration = currentDuration
-        guard duration > 0, !didEnd, !correctingResume, !isRecovering, pendingSeek == nil, !isPreviewClip else { return }
+        guard playsRequested, duration > 0, !didEnd, !correctingResume, !isRecovering, pendingSeek == nil, !isPreviewClip else { return }
         let position = finished ? duration : currentPosition
         if pausedResume.target != nil && position <= 1 { return }
         guard position > 0 else { return }
@@ -1850,6 +2321,13 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         relay.stop()
         cancelStartup()
         recordProgress(force: true)
+        if request.translator != openedWith {
+            NotificationCenter.default.post(
+                name: .dubChangedInPlayer,
+                object: nil,
+                userInfo: ["postId": request.postId, "translatorId": request.translator.id]
+            )
+        }
         // Hide finished movies immediately, even if the site's history is slow or offline.
         NotificationCenter.default.post(name: .localProgressChanged, object: nil)
         // Once the final position reaches the site, let "continue watching" refresh.
@@ -1861,6 +2339,9 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         loadTask?.cancel()
         errorTask?.cancel()
         subtitleTask?.cancel()
+        secondSubtitleTask?.cancel()
+        moreSubtitlesTask?.cancel()
+        translatorTask?.cancel()
         clearPauseRepair()
         cancelReserve()
         if let player { stopObserving(player) }

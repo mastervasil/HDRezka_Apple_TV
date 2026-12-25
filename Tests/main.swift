@@ -638,3 +638,70 @@ do {
     precondition(tick(98, 1.2))
     print("MP4 fallback stall, HLS return, refill, pause, manual seek and cooldown OK")
 }
+
+MainActor.assumeIsolated {
+    let suite = UserDefaults(suiteName: "subtitle-look-tests-\(UUID().uuidString)")!
+    let look = SubtitleLook(defaults: suite)
+    precondition(look.size == .normal && look.backdrop == .shadow)
+    look.size = .large
+    look.backdrop = .translucent
+    look.setShift(0.75, for: "42|56")
+    look.setShift(-500, for: "42|99")
+    precondition(look.shift(for: "42|56") == 0.75)
+    precondition(look.shift(for: "42|99") == -300)
+    precondition(SubtitleLook.shiftText(0) == nil)
+    precondition(SubtitleLook.shiftText(0.5) != nil)
+    look.setShift(0, for: "42|56")
+    precondition(look.shift(for: "42|56") == 0)
+
+    let orig = Translator(id: "238", name: "Оригинал (+субтитры)")
+    let dub = Translator(id: "56", name: "Дубляж")
+    precondition(orig.hasSubtitles && !dub.hasSubtitles)
+    let ruFull = SubtitleTrack(label: "Русский", url: URL(string: "https://cdn.test/ru-full.vtt")!, language: "ru")
+    let enFull = SubtitleTrack(label: "English", url: URL(string: "https://cdn.test/en-full.vtt")!, language: "en")
+    let ruForced = SubtitleTrack(label: "Русский", url: URL(string: "https://cdn.test/ru-forced.vtt")!, language: "ru")
+
+    let merged = SubtitleCatalog.mergedTracks(
+        current: dub,
+        original: orig,
+        translators: [dub, orig],
+        otherSources: [orig],
+        subtitlesByDub: [dub: [ruForced], orig: [ruFull, enFull]],
+        linesByFile: [ruFull.url: 800, enFull.url: 820, ruForced.url: 24],
+        unreadFiles: [],
+        duration: 3600
+    )
+    precondition(merged.count == 3)
+    precondition(merged.contains(where: { $0.label == "Русский" && !$0.isForced && $0.url == ruFull.url }))
+    precondition(merged.contains(where: { $0.label == "Русский" && $0.isForced && $0.url == ruForced.url }))
+    let second = SubtitleCatalog.secondTracks(in: merged, primary: ruFull)
+    precondition(second.map(\.label) == ["English"])
+    precondition(SubtitleCatalog.clampedSeekTarget(4200, duration: 3600) == 3598)
+
+    // Without Premium, saved Premium preference falls back to highest free quality.
+    let q4k = StreamQuality(label: "4K", url: URL(string: "https://cdn.test/4k.m3u8")!, fallbackURL: nil, isPremium: true)
+    let q1080 = StreamQuality(label: "1080p", url: URL(string: "https://cdn.test/1080.m3u8")!, fallbackURL: nil, isPremium: false)
+    precondition(QualityPreference.pick(from: [q4k, q1080], allowPremium: false, preferred: "4K")?.label == "1080p")
+    precondition(QualityPreference.pick(from: [q4k, q1080], allowPremium: true, preferred: "4K")?.label == "4K")
+
+    let day = SeriesUpdateDay(dateLabel: "Сегодня, 24 декабря 2026", updates: [
+        SeriesUpdate(item: MediaItem(path: "/series/12-show.html", title: "Show", subtitle: "", posterURL: nil, kind: .series, badge: nil),
+                     season: "2", episode: "5", translation: "LostFilm"),
+        SeriesUpdate(item: MediaItem(path: "/series/12-show.html", title: "Show", subtitle: "", posterURL: nil, kind: .series, badge: nil),
+                     season: "2", episode: "5", translation: "HDrezka Studio"),
+    ])
+    precondition(day.isToday && Set(day.updates.map(\.id)).count == 2)
+
+    precondition(TopShelfBridge.sanitizedAppGroup("$(TOPSHELF_APP_GROUP)") == nil)
+    precondition(TopShelfBridge.sanitizedAppGroup("group.com.mrgsdev.hdrezkatv") == "group.com.mrgsdev.hdrezkatv")
+    let sampleItems = (1...8).map { i in
+        MediaItem(path: "/films/drama/\(1000 + i)-film-\(i).html", title: "Film \(i)", subtitle: "2026",
+                  posterURL: URL(string: "https://static.hdrezka.ac/i/\(i).jpg"), kind: .film, badge: nil)
+    }
+    let snap = TopShelfBridge.makeSnapshot(items: sampleItems, progressForPath: { $0.contains("1001") ? 0.42 : 0 })
+    precondition(snap.items.count == TopShelfBridge.maxItems)
+    let deepURL = TopShelfBridge.deepLinkURL(for: snap.items[0])!
+    precondition(TopShelfBridge.mediaItem(from: deepURL)?.path == snap.items[0].path)
+    precondition(TopShelfBridge.mediaItem(from: URL(string: "rezkatv://open?path=https://evil.example/x")!) == nil)
+    print("Subtitles, Premium quality lock, SeriesUpdate and TopShelfBridge OK")
+}

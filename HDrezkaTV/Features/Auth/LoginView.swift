@@ -5,7 +5,7 @@ struct LoginView: View {
 
     @State private var email = ""
     @State private var password = ""
-    @State private var mirror = Mirror.current.absoluteString
+    @State private var mirror = Mirror.name(of: Mirror.current)
     @State private var isLoading = false
     @State private var errorText: String?
     @State private var phoneLogin = PhoneLoginModel()
@@ -20,6 +20,7 @@ struct LoginView: View {
                 Text("Войдите в свой аккаунт HDrezka, чтобы смотреть фильмы и сериалы на Apple TV.")
                     .font(.title3)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 phoneLoginCard
             }
             .frame(maxWidth: 820, alignment: .leading)
@@ -63,11 +64,12 @@ struct LoginView: View {
                     Text("Зеркало сайта")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    TextField("https://rezka.fi", text: $mirror)
+                    TextField("rezka.fi", text: $mirror)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .onSubmit(applyMirror)
+                        .onChange(of: mirror) { _, value in mirror = Mirror.droppingHTTPS(value) }
+                        .onSubmit { if applyMirror() { auth.refresh() } }
                     Text(SettingsView.mirrorHint)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -116,25 +118,26 @@ struct LoginView: View {
             }
         }
         .padding(28)
+        .fixedSize(horizontal: false, vertical: true)
         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 28))
     }
 
-    private func applyMirror() {
-        if let url = Mirror.normalize(mirror) {
-            Mirror.current = url
-            mirror = url.absoluteString
-            errorText = nil
-            auth.refresh()
-        } else {
+    /// False if what is typed is not an address: then the mirror stays as it was.
+    private func applyMirror() -> Bool {
+        guard let url = Mirror.normalize(mirror) else {
             errorText = String(localized: "Некорректный адрес зеркала")
+            return false
         }
+        Mirror.current = url
+        mirror = Mirror.name(of: url)
+        errorText = nil
+        return true
     }
 
     private func signIn() async {
         guard !isLoading, !email.isEmpty, !password.isEmpty else { return }
-        applyMirror()
+        guard applyMirror() else { return }
         isLoading = true
-        errorText = nil
         do {
             try await auth.login(email: email.trimmingCharacters(in: .whitespaces), password: password)
             password = ""

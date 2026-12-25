@@ -115,6 +115,14 @@ final class DetailsModel {
         }
     }
 
+    /// Another dub was picked in the player: «Продолжить» here goes on in it, as it would on the page
+    /// opened anew.
+    func dubChanged(_ note: Notification) async {
+        guard let details, note.userInfo?["postId"] as? String == details.postId,
+              let translator = details.translators.first(where: { $0.id == note.userInfo?["translatorId"] as? String }) else { return }
+        await select(translator)
+    }
+
     private func loadSeasons(_ details: MediaDetails, _ translator: Translator) async {
         episodeLoadGeneration += 1
         let generation = episodeLoadGeneration
@@ -382,6 +390,7 @@ final class DetailsModel {
             posterURL: details.posterURL ?? item.posterURL,
             favs: details.favs,
             translator: translator,
+            translators: details.translators,
             seasons: seasons,
             seasonId: episode?.seasonId,
             episodeId: episode?.id,

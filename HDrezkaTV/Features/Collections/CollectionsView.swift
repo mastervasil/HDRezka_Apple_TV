@@ -2,17 +2,19 @@ import SwiftUI
 
 /// The site's collections ("Фильмы Netflix", "Сериалы 2024 года"…), with announcements first.
 struct CollectionsView: View {
-    @State private var loader = PagedLoader<MediaCollection>()
+    @Bindable var loader: PagedLoader<MediaCollection>
+    /// The section has just been opened from the menu: the time to bring an old list up to date.
+    @State private var isOpening = true
 
     private let columns = Array(repeating: GridItem(.fixed(380), spacing: 48, alignment: .top), count: 4)
 
     var body: some View {
-        ScrollView {
+        SectionScrollView(place: $loader.place) { focus in
             VStack(alignment: .leading, spacing: 40) {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 60) {
                     CollectionCard(listing: .announcements, coverURL: nil, count: nil, icon: "megaphone")
                     ForEach(loader.items) { collection in
-                        CollectionCard(listing: collection.listing, coverURL: collection.coverURL, count: collection.count)
+                        CollectionCard(listing: collection.listing, coverURL: collection.coverURL, count: collection.count, focus: focus)
                             .onAppear {
                                 if collection.id == loader.items.last?.id {
                                     Task { await loader.loadMore() }
@@ -27,7 +29,9 @@ struct CollectionsView: View {
             .padding(.vertical, 40)
         }
         .task {
-            guard loader.needs("collections") else { return }
+            let isOpening = isOpening
+            self.isOpening = false
+            guard loader.needs("collections") || (isOpening && loader.isOld) else { return }
             loader.reset(key: "collections") { try await RezkaClient.shared.collections(page: $0) }
             await loader.loadMore()
         }
@@ -40,6 +44,7 @@ private struct CollectionCard: View {
     let count: Int?
     /// Drawn instead of a cover, for entries the site shows without one.
     var icon: String? = nil
+    var focus: FocusState<String?>.Binding?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -67,6 +72,7 @@ private struct CollectionCard: View {
                 }
             }
             .buttonStyle(.card)
+            .place(listing.id, in: focus)
 
             Text(listing.title)
                 .font(.system(size: 24, weight: .medium))

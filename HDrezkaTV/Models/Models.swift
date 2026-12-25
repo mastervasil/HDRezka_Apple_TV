@@ -134,6 +134,11 @@ struct Translator: Identifiable, Hashable, Codable {
     var isAds = "0"
     var isDirector = "0"
     var isPremium = false
+
+    /// Whether the dub's name suggests full subtitles (e.g. "Оригинал (+субтитры)").
+    var hasSubtitles: Bool {
+        name.localizedCaseInsensitiveContains("субтитр") || name.localizedCaseInsensitiveContains("оригинал")
+    }
 }
 
 struct Episode: Identifiable, Hashable, Codable {
@@ -341,8 +346,20 @@ struct SubtitleTrack: Identifiable, Hashable {
     let label: String
     let url: URL
     let language: String?
+    /// True when the file holds only a fraction of the lines (e.g. signs and untranslated speech).
+    var isForced = false
 
-    var id: String { label }
+    var id: String { isForced ? "\(label)|forced" : label }
+
+    var title: String {
+        isForced ? String(localized: "\(label) (форсированные)") : label
+    }
+
+    var forced: SubtitleTrack {
+        var copy = self
+        copy.isForced = true
+        return copy
+    }
 }
 
 struct StreamInfo {

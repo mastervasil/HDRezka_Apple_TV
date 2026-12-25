@@ -13,6 +13,9 @@ enum Mirror {
             let old = current
             UserDefaults.standard.set(newValue.absoluteString, forKey: key)
             CookieVault.migrate(from: old, to: newValue)
+            if old != newValue {
+                NotificationCenter.default.post(name: .mirrorChanged, object: nil)
+            }
         }
     }
 
@@ -21,8 +24,23 @@ enum Mirror {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         if !text.contains("://") { text = "https://" + text }
-        guard let components = URLComponents(string: text), let host = components.host, host.contains(".") else { return nil }
+        guard let components = URLComponents(string: text),
+              let host = components.host?.lowercased(),
+              host.contains("."),
+              !host.contains(where: { $0.isWhitespace || $0 == "%" }) else { return nil }
         return URL(string: "\(components.scheme ?? "https")://\(host)/")
+    }
+
+    /// What an address field shows: `rezka.fi` alone, as https goes without saying.
+    static func name(of url: URL) -> String {
+        guard url.scheme == "https", let host = url.host() else { return url.absoluteString }
+        return host
+    }
+
+    /// Strips a leading `https://` when typed or pasted into a mirror field.
+    static func droppingHTTPS(_ input: String) -> String {
+        guard let scheme = input.range(of: "https://", options: [.caseInsensitive, .anchored]) else { return input }
+        return String(input[scheme.upperBound...])
     }
 
     // MARK: Search
@@ -70,4 +88,9 @@ enum Mirror {
         guard html.contains("id=\"loginForm\"") || html.contains("b-content__inline_item") else { return nil }
         return response.url.flatMap { normalize($0.absoluteString) }
     }
+}
+
+extension Notification.Name {
+    /// Posted when the active site mirror changes so section caches can reset.
+    static let mirrorChanged = Notification.Name("mirrorChanged")
 }

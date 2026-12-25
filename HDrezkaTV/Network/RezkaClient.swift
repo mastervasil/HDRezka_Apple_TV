@@ -110,6 +110,13 @@ final class RezkaClient {
         CookieVault.clear()
     }
 
+    /// The dated series-update feed in the home page's sidebar, using the current account session.
+    func seriesUpdates() async throws -> [SeriesUpdateDay] {
+        let doc = try await document(url(""))
+        try Task.checkCancellation()
+        return try RezkaParser.seriesUpdates(in: doc, base: baseURL)
+    }
+
     // MARK: Listings
 
     func catalog(_ section: CatalogSection?, filter: CatalogFilter = .last, page: Int = 1) async throws -> Page<MediaItem> {
@@ -535,6 +542,8 @@ extension Notification.Name {
     static let localProgressChanged = Notification.Name("localProgressChanged")
     /// Posted when playback progress may have changed the site's "continue watching" list.
     static let watchHistoryChanged = Notification.Name("watchHistoryChanged")
+    /// The player closed in another dub than it was opened with: `postId` and `translatorId`.
+    static let dubChangedInPlayer = Notification.Name("dubChangedInPlayer")
     /// Posted when bookmarks were changed outside the bookmarks screen, e.g. on a details page.
     static let bookmarksChanged = Notification.Name("bookmarksChanged")
 }

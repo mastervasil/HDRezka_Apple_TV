@@ -1,0 +1,41 @@
+name: Build unsigned tvOS IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run unit tests
+        run: Tests/run.sh
+
+      - name: Build unsigned HDrezkaTV.app (free-account compatible)
+        run: |
+          xcodebuild \
+            -project HDrezkaTV.xcodeproj \
+            -scheme HDrezkaTV \
+            -configuration Release \
+            -sdk appletvos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-appletvos/HDrezkaTV.app Payload/
+          zip -qry HDrezkaTV-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HDrezkaTV-unsigned-ipa
+          path: HDrezkaTV-unsigned.ipa

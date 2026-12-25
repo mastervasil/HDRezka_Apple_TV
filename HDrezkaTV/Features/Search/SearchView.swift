@@ -1,13 +1,20 @@
 import SwiftUI
 
+@MainActor
+@Observable
+final class SearchModel {
+    var query = ""
+    let loader = PagedLoader<MediaItem>()
+}
+
 struct SearchView: View {
-    @State private var query = ""
-    @State private var loader = PagedLoader<MediaItem>()
+    @Bindable var model: SearchModel
 
     var body: some View {
-        ScrollView {
+        @Bindable var loader = model.loader
+        SectionScrollView(place: $loader.place) { focus in
             VStack(alignment: .leading, spacing: 40) {
-                MediaGrid(items: loader.items) { await loader.loadMore() }
+                MediaGrid(items: loader.items, focus: focus) { await loader.loadMore() }
                 if loader.key != nil {
                     PagedFooter(loader: loader, emptyText: String(localized: "По запросу «\(loader.key ?? "")» ничего не найдено"))
                 }
@@ -15,14 +22,16 @@ struct SearchView: View {
             .padding(.horizontal, 80)
             .padding(.vertical, 40)
         }
-        .searchable(text: $query, prompt: "Фильмы, сериалы, мультфильмы")
-        .task(id: query) {
-            let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The section starts lower than others (see MainTabView): titles scroll up past its edge.
+        .scrollClipDisabled()
+        .searchable(text: $model.query, prompt: "Фильмы, сериалы, мультфильмы")
+        .task(id: model.query) {
+            let text = model.query.trimmingCharacters(in: .whitespacesAndNewlines)
             guard text.count >= 2 else {
                 loader.clear()
                 return
             }
-            guard text != loader.key else { return }
+            guard loader.needs(text) else { return }
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled else { return }
             loader.reset(key: text) { page in

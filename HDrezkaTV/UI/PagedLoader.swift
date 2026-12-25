@@ -11,6 +11,10 @@ final class PagedLoader<Item: Identifiable & Sendable> where Item.ID == String {
     private(set) var hasMore = false
     /// Identifies what is loaded (filter, query, folder) so views can skip reloading on re-appear.
     private(set) var key: String?
+    /// The card that had the focus last, for the list to open at when its section is opened again.
+    var place: String?
+    /// Whether the list has been here long enough to have changed on the site (30 minutes).
+    var isOld: Bool { loadedAt.map { Date().timeIntervalSince($0) > 30 * 60 } ?? false }
 
     private var page = 0
     private var generation = 0
@@ -18,6 +22,7 @@ final class PagedLoader<Item: Identifiable & Sendable> where Item.ID == String {
     /// The page on its way, in a task of its own: a view cancels its tasks as it goes, and one that
     /// comes back at once would find that load still ending and start none.
     @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var loadedAt: Date?
     @ObservationIgnored private var reloaded = false
 
     /// Whether this list still has to be loaded: another one is here, or nothing is.
@@ -43,6 +48,8 @@ final class PagedLoader<Item: Identifiable & Sendable> where Item.ID == String {
         hasMore = false
         error = nil
         isLoading = false
+        place = nil
+        loadedAt = nil
     }
 
     /// Drops an item removed on the site without reloading, so focus stays where it was.
@@ -98,12 +105,14 @@ final class PagedLoader<Item: Identifiable & Sendable> where Item.ID == String {
         page = count
         hasMore = more
         error = nil
+        loadedAt = Date()
         loading = nil
         return true
     }
 
     private func load(_ fetch: (Int) async throws -> Page<Item>, generation current: Int) async {
         guard current == generation else { return }
+        if loadedAt == nil { loadedAt = Date() }
         do {
             // The next page is asked for when the last card shows up, so one of repeats alone (the list
             // moved on the site meanwhile) would end the list here: it is passed over, a few in a row.

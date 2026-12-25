@@ -195,14 +195,7 @@ struct TrailerCodeView: View {
         VStack(spacing: 40) {
             Text("Трейлер на YouTube")
                 .font(.title2.bold())
-            if let code = Self.code(for: page) {
-                Image(uiImage: code)
-                    .interpolation(.none)
-                    .resizable()
-                    .frame(width: 420, height: 420)
-                    .padding(24)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 24))
-            }
+            QRCodeImage(url: page)
             Text("Наведите камеру телефона на код, чтобы открыть трейлер. На Apple TV с приложением YouTube он откроется сразу.")
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -215,6 +208,23 @@ struct TrailerCodeView: View {
         }
         .padding(60)
         .frame(width: 1100)
+    }
+}
+
+/// A link as a QR code for a phone's camera.
+struct QRCodeImage: View {
+    let url: URL
+    var side: CGFloat = 420
+
+    var body: some View {
+        if let code = Self.code(for: url) {
+            Image(uiImage: code)
+                .interpolation(.none)
+                .resizable()
+                .frame(width: side, height: side)
+                .padding(24)
+                .background(.white, in: RoundedRectangle(cornerRadius: 24))
+        }
     }
 
     private static func code(for url: URL) -> UIImage? {
@@ -240,8 +250,7 @@ struct PersonCard: View {
                 PersonPhoto(url: person.photoURL)
                     .frame(width: 170, height: 170)
             }
-            .buttonStyle(.card)
-            .clipShape(Circle())
+            .buttonStyle(PersonButtonStyle())
             .disabled(person.path == nil)
             VStack(spacing: 4) {
                 Text(person.name)
@@ -255,6 +264,27 @@ struct PersonCard: View {
                 }
             }
             .frame(width: 200)
+        }
+    }
+}
+
+/// Round, with a ring and a size of its own under the focus: the system's card is a rectangle, and cut to
+/// a circle it loses the shadow and the growth that tell it is focused.
+private struct PersonButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Face(configuration: configuration)
+    }
+
+    private struct Face: View {
+        let configuration: Configuration
+        @Environment(\.isFocused) private var isFocused
+
+        var body: some View {
+            configuration.label
+                .overlay(Circle().strokeBorder(.white, lineWidth: isFocused ? 6 : 0))
+                .scaleEffect(configuration.isPressed ? 1.04 : isFocused ? 1.12 : 1)
+                .shadow(color: .black.opacity(isFocused ? 0.5 : 0), radius: 24, y: 14)
+                .animation(.easeOut(duration: 0.15), value: isFocused)
         }
     }
 }

@@ -72,6 +72,8 @@ struct PersonView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                // Takes the focus as the page opens: on the first shelf it scrolled the name off the screen.
+                .focusPanel()
                 .padding(.horizontal, 80)
 
                 if details.careers.isEmpty {

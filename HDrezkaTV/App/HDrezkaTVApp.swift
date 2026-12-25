@@ -43,33 +43,43 @@ struct RootView: View {
 struct MainTabView: View {
     @AppStorage("onboardingSeen") private var onboardingSeen = false
     @State private var showsTour = false
+    @State private var sections = SectionStates()
+    @State private var selectedTab = "home"
+    @State private var homePath = NavigationPath()
+    @State private var release: UpdateCheck.Release?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        TabView {
-            Tab("Главная", systemImage: "house") {
-                NavigationStack { HomeView().mediaDestinations() }
+        TabView(selection: $selectedTab) {
+            Tab("Главная", systemImage: "house", value: "home") {
+                NavigationStack(path: $homePath) { HomeView(model: sections.home).mediaDestinations() }
             }
-            Tab(role: .search) {
-                NavigationStack { SearchView().mediaDestinations() }
+            Tab("Новые серии", systemImage: "sparkles.tv", value: "updates") {
+                NavigationStack { UpdatesView(model: sections.updates).mediaDestinations() }
             }
-            Tab("Что посмотреть?", systemImage: "dice") {
-                NavigationStack { RouletteView().mediaDestinations() }
+            Tab("Поиск", systemImage: "magnifyingglass", value: "search", role: .search) {
+                NavigationStack { SearchView(model: sections.search).mediaDestinations() }
+                    // The search field starts in the corner, under the name of the section.
+                    .padding(.top, 60)
+            }
+            Tab("Что посмотреть?", systemImage: "dice", value: "roulette") {
+                NavigationStack { RouletteView(model: sections.roulette).mediaDestinations() }
             }
             ForEach(CatalogSection.allCases) { section in
-                Tab(section.title, systemImage: section.systemImage) {
-                    NavigationStack { CatalogView(section: section).mediaDestinations() }
+                Tab(section.title, systemImage: section.systemImage, value: section.rawValue) {
+                    NavigationStack { CatalogView(model: sections.catalog(section)).mediaDestinations() }
                 }
             }
-            Tab("Подборки", systemImage: "square.stack") {
-                NavigationStack { CollectionsView().mediaDestinations() }
+            Tab("Подборки", systemImage: "square.stack", value: "collections") {
+                NavigationStack { CollectionsView(loader: sections.collections).mediaDestinations() }
             }
-            Tab("Закладки", systemImage: "bookmark") {
-                NavigationStack { BookmarksView().mediaDestinations() }
+            Tab("Закладки", systemImage: "bookmark", value: "bookmarks") {
+                NavigationStack { BookmarksView(model: sections.bookmarks).mediaDestinations() }
             }
-            Tab("Итоги", systemImage: "chart.bar.fill") {
-                NavigationStack { StatsView().mediaDestinations() }
+            Tab("Итоги", systemImage: "chart.bar.fill", value: "stats") {
+                NavigationStack { StatsView(period: sections.stats).mediaDestinations() }
             }
-            Tab("Настройки", systemImage: "gearshape") {
+            Tab("Настройки", systemImage: "gearshape", value: "settings") {
                 NavigationStack { SettingsView() }
             }
         }
@@ -77,5 +87,29 @@ struct MainTabView: View {
         // The tour, once after signing in; Settings opens it again.
         .fullScreenCover(isPresented: $showsTour) { OnboardingView() }
         .onAppear { if !onboardingSeen { showsTour = true } }
+        .sheet(item: $release) { UpdateView(release: $0) }
+        .task(id: scenePhase) { await announceUpdate() }
+        .onReceive(NotificationCenter.default.publisher(for: .mirrorChanged)) { _ in
+            sections = SectionStates()
+            homePath = NavigationPath()
+        }
+        .onOpenURL { url in
+            guard let item = TopShelfBridge.mediaItem(from: url) else { return }
+            selectedTab = "home"
+            homePath = NavigationPath()
+            homePath.append(item)
+        }
+    }
+
+    /// Tells of a new version once, when REZKA is opened or comes back; never over the player or
+    /// anything else that is open.
+    private func announceUpdate() async {
+        guard scenePhase == .active, onboardingSeen else { return }
+        // Home's own requests go first.
+        try? await Task.sleep(for: .seconds(4))
+        guard !Task.isCancelled, let found = await UpdateCheck.shared.newRelease(),
+              !Task.isCancelled, !PlayerPresenter.isCovered else { return }
+        UpdateCheck.shared.noteAnnounced(found)
+        release = found
     }
 }

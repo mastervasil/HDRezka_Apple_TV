@@ -2,6 +2,17 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>rezkatv</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>rezkatv</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>
@@ -11,5 +22,7 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Нужно для входа с телефона: страница входа открывается на устройстве в той же сети.</string>
+	<key>TopShelfAppGroup</key>
+	<string>$(TOPSHELF_APP_GROUP)</string>
 </dict>
 </plist>

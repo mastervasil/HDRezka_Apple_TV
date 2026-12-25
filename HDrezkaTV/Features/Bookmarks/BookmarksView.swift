@@ -21,6 +21,8 @@ final class BookmarksModel {
         foldersError = nil
         do {
             folders = try await RezkaClient.shared.bookmarkFolders()
+            // Apart from the screen: counting may open the folders one by one.
+            Task { [folders] in await AchievementTracker.shared.noteBookmarks(in: folders) }
             if selectedFolder == nil { selectedFolderId = folders.first?.id }
         } catch where !error.isCancellation {
             foldersError = error
@@ -128,28 +130,38 @@ struct BookmarksView: View {
         case create, rename
     }
 
-    @State private var model = BookmarksModel()
+    @Bindable var model: BookmarksModel
+    /// The section has just been opened from the menu: the time to bring an old list up to date.
+    @State private var isOpening = true
     @State private var editor: Editor?
     @State private var folderName = ""
     @State private var confirmDelete = false
-    /// The card that had the focus last.
-    @State private var place: String?
     @FocusState private var focused: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 50) {
-                if !model.folders.isEmpty {
-                    folderBar
-                }
+        @Bindable var loader = model.loader
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 50) {
+                    if !model.folders.isEmpty {
+                        folderBar
+                    }
 
-                MediaGrid(items: model.loader.items, focus: $focused, onReachEnd: { await model.loader.loadMore() }, actions: actions(for:))
-                if model.selectedFolderId != nil {
-                    PagedFooter(loader: model.loader, emptyText: String(localized: "В этой папке пока пусто. Добавляйте сюда фильмы и сериалы кнопкой «В закладки» в их карточке."))
+                    MediaGrid(items: loader.items, focus: $focused, onReachEnd: { await loader.loadMore() }, actions: actions(for:))
+                    if model.selectedFolderId != nil {
+                        PagedFooter(loader: loader, emptyText: String(localized: "В этой папке пока пусто. Добавляйте сюда фильмы и сериалы кнопкой «В закладки» в их карточке."))
+                    }
+                }
+                .padding(.horizontal, 80)
+                .padding(.vertical, 40)
+            }
+            .task {
+                if let place = loader.place {
+                    proxy.scrollTo(place, anchor: .center)
+                    try? await Task.sleep(for: .milliseconds(50))
+                    focused = place
                 }
             }
-            .padding(.horizontal, 80)
-            .padding(.vertical, 40)
         }
         .overlay {
             if model.folders.isEmpty {
@@ -176,11 +188,13 @@ struct BookmarksView: View {
             model.isStale = true
         }
         .onAppear {
-            guard model.isStale else { return }
+            let isOpening = isOpening
+            self.isOpening = false
+            guard model.isStale || (isOpening && model.loader.isOld) else { return }
             Task { await model.reload() }
         }
-        .onChange(of: focused) { if let focused { place = focused } }
-        .refocuses($focused, from: place, after: { if model.isStale { await model.reload() } }, to: card(after:))
+        .onChange(of: focused) { if let focused { model.loader.place = focused } }
+        .refocuses($focused, from: model.loader.place, after: { if model.isStale { await model.reload() } }, to: card(after:))
         .alert(editor == .rename ? "Переименовать папку" : "Новая папка", isPresented: Binding(
             get: { editor != nil },
             set: { if !$0 { editor = nil } }
@@ -279,11 +293,11 @@ struct BookmarksView: View {
     /// Long-press menu on a poster: remove it from the folder or move it to another one.
     private func actions(for item: MediaItem) -> [CardAction] {
         guard let folder = model.selectedFolder else { return [] }
-        let remove = CardAction(title: "Убрать из «\(folder.name)»", systemImage: "trash", isDestructive: true) {
+        let remove = CardAction(title: String(localized: "Убрать из «\(folder.name)»"), systemImage: "trash", isDestructive: true) {
             Task { await model.remove(item) }
         }
         let moves = model.folders.filter { $0.id != folder.id }.map { target in
-            CardAction(title: "Перенести в «\(target.name)»", systemImage: "folder") {
+            CardAction(title: String(localized: "Перенести в «\(target.name)»"), systemImage: "folder") {
                 Task { await model.move(item, to: target) }
             }
         }

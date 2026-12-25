@@ -13,11 +13,14 @@ struct ParentalSection: View {
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                 Button("Повторить", action: parental.load)
-            } else if let limit = parental.limit {
-                LabeledContent("Возраст", value: String(localized: "до \(limit.title)"))
-                Button("Изменить или выключить…") { sheet = .manage }
             } else {
-                Button("Включить детский режим…") { sheet = .setup }
+                if let limit = parental.limit {
+                    LabeledContent("Возраст", value: String(localized: "до \(limit.title)"))
+                }
+                // One button for both, so the focus is still on it after kid mode is turned on or off.
+                Button(parental.limit == nil ? "Включить детский режим…" : "Изменить или выключить…") {
+                    sheet = parental.limit == nil ? .setup : .manage
+                }
             }
         } header: {
             Text("Детский режим")
@@ -53,6 +56,8 @@ struct ParentalSheet: View {
     @State private var level = AgeLimit.age12
     @State private var code = ""
     @State private var message: String?
+    /// On the button a step without the keypad goes on with.
+    @FocusState private var isMainFocused: Bool
 
     private let parental = ParentalControl.shared
 
@@ -63,7 +68,8 @@ struct ParentalSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 50) {
+        // Close enough for the keypad and a message under it to fit the screen together.
+        VStack(spacing: 36) {
             content
             if let message {
                 Text(message)
@@ -71,7 +77,7 @@ struct ParentalSheet: View {
                     .multilineTextAlignment(.center)
             }
         }
-        .padding(80)
+        .padding(.horizontal, 80)
         .frame(maxWidth: 1300)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.regularMaterial)
@@ -89,16 +95,16 @@ struct ParentalSheet: View {
                 Button("Дальше") { go(.newPIN) }
             }
 
-        case .newPIN:
-            title("Придумайте PIN-код", "4 цифры. Он понадобится, чтобы изменить или выключить детский режим.")
-            PINPad { pin in go(.repeatPIN(pin)) }
-            buttons { Button("Отмена") { dismiss() } }
-
-        case let .repeatPIN(first):
-            title("Введите PIN-код ещё раз", "Чтобы не ошибиться в нём.")
-            PINPad { pin in savePIN(first, pin) }
-                .id(first)
-            buttons { Button("Отмена") { dismiss() } }
+        // One keypad for all of them, so the focus stays on the last key from step to step.
+        case .newPIN, .repeatPIN, .enterPIN:
+            pinTitle
+            PINPad(done: take)
+            buttons {
+                Button("Отмена") { dismiss() }
+                if step == .enterPIN {
+                    Button("Забыли PIN-код?") { go(.forgotPIN) }
+                }
+            }
 
         case let .showCode(recovery):
             title("Код восстановления", "Запишите его. Если вы забудете PIN-код, этот код поможет задать новый. Больше он показан не будет.")
@@ -107,16 +113,7 @@ struct ParentalSheet: View {
                 .padding(.horizontal, 50)
                 .padding(.vertical, 30)
                 .background(Brand.panel, in: RoundedRectangle(cornerRadius: 30))
-            buttons { Button("Я записал код") { dismiss() } }
-
-        case .enterPIN:
-            title("Введите PIN-код", "Чтобы изменить или выключить детский режим.")
-            PINPad { pin in handle(parental.check(pin: pin), next: .manage) }
-                .id(message ?? "")
-            buttons {
-                Button("Отмена") { dismiss() }
-                Button("Забыли PIN-код?") { go(.forgotPIN) }
-            }
+            buttons { Button("Я записал код") { dismiss() }.focused($isMainFocused) }
 
         case .forgotPIN:
             title("Код восстановления", "Введите код, который был показан при включении детского режима или последней смене PIN-кода.")
@@ -140,12 +137,34 @@ struct ParentalSheet: View {
                     dismiss()
                 }
                 Button("Сменить PIN-код") { go(.newPIN) }
-                Button("Выключить", role: .destructive) {
+                Button {
                     parental.setLimit(nil)
                     dismiss()
+                } label: {
+                    DangerLabel("Выключить")
                 }
                 Button("Отмена") { dismiss() }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var pinTitle: some View {
+        switch step {
+        case .repeatPIN:
+            title("Введите PIN-код ещё раз", "Чтобы не ошибиться в нём.")
+        case .enterPIN:
+            title("Введите PIN-код", "Чтобы изменить или выключить детский режим.")
+        default:
+            title("Придумайте PIN-код", "4 цифры. Он понадобится, чтобы изменить или выключить детский режим.")
+        }
+    }
+
+    private func take(_ pin: String) {
+        switch step {
+        case .newPIN: go(.repeatPIN(pin))
+        case let .repeatPIN(first): savePIN(first, pin)
+        default: handle(parental.check(pin: pin), next: .manage)
         }
     }
 
@@ -192,6 +211,11 @@ struct ParentalSheet: View {
         message = nil
         code = ""
         step = next
+        // The step before had the focus and is gone; tvOS gives it to nothing on the new one by itself.
+        Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            isMainFocused = true
+        }
     }
 
     private func savePIN(_ first: String, _ second: String) {
@@ -239,17 +263,16 @@ private struct PINPad: View {
                 ForEach(rows, id: \.self) { row in
                     HStack(spacing: 20) {
                         ForEach(row, id: \.self) { key in
-                            if key.isEmpty {
-                                Color.clear.frame(width: 150, height: 90)
-                            } else {
-                                Button {
-                                    press(key)
-                                } label: {
-                                    Text(verbatim: key)
-                                        .font(.title2.weight(.semibold))
-                                        .frame(width: 110, height: 60)
-                                }
+                            Button {
+                                press(key)
+                            } label: {
+                                Text(verbatim: key)
+                                    .font(.title2.weight(.semibold))
+                                    .frame(width: 110, height: 60)
                             }
+                            // Takes the room of a key, so 0 stands under 8.
+                            .opacity(key.isEmpty ? 0 : 1)
+                            .disabled(key.isEmpty)
                         }
                     }
                 }

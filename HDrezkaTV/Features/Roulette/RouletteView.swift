@@ -3,7 +3,7 @@ import SwiftUI
 /// "Что посмотреть?": a reel of posters that spins to a random title, or shows one at once, with what
 /// it landed on and buttons to watch it or roll again.
 struct RouletteView: View {
-    @State private var model = RouletteModel()
+    @Bindable var model: RouletteModel
     /// Picks at once instead of spinning the reel; remembered on this Apple TV.
     @AppStorage("rouletteWithoutAnimation") private var withoutAnimation = false
     @State private var choosing: Choice?
@@ -220,8 +220,14 @@ struct RouletteView: View {
             // Nothing to roll from until the first list has come, unless it failed and a roll should retry.
             .disabled(model.isBusy || (model.reel.isEmpty && model.error == nil))
 
-            Toggle("Без анимации", isOn: $withoutAnimation)
-                .fixedSize()
+            // Not a Toggle: tvOS writes its state as "On" even when everything else is in Russian.
+            Button { withoutAnimation.toggle() } label: {
+                HStack(spacing: 24) {
+                    Text("Без анимации")
+                    Text(withoutAnimation ? "Вкл." : "Выкл.")
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }

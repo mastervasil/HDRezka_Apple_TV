@@ -7,6 +7,15 @@ enum StatsRoute: Hashable {
     case achievements
 }
 
+/// The month or year «Итоги» show.
+@MainActor
+@Observable
+final class StatsPeriod {
+    var span = StatsView.Span.month
+    /// A day inside the month or year on screen.
+    var anchor = Date()
+}
+
 /// «Итоги»: how much was watched in REZKA on this Apple TV over a month, a year or all along, by day
 /// or month, in which genres, dubs and titles most, and the yearly goal.
 struct StatsView: View {
@@ -22,15 +31,16 @@ struct StatsView: View {
         }
     }
 
-    @State private var span = Span.month
-    /// A day inside the month or year on screen.
-    @State private var anchor = Date()
+    @Bindable var period: StatsPeriod
     @State private var goals = WatchGoal.all
     @State private var isEditingGoal = false
 
     private let stats = WatchStats.shared
     private let tracker = AchievementTracker.shared
     private let calendar = Calendar.current
+
+    private var span: Span { period.span }
+    private var anchor: Date { period.anchor }
 
     /// Origin tags the site files among genres.
     private static let notGenres: Set<String> = ["Зарубежные", "Русские", "Украинские"]
@@ -90,7 +100,7 @@ struct StatsView: View {
         HStack(spacing: 30) {
             // A menu, not segments: the remote's left from a segmented control never reaches the side menu.
             Menu {
-                Picker("Период", selection: $span) {
+                Picker("Период", selection: $period.span) {
                     ForEach(Span.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
             } label: {
@@ -164,16 +174,17 @@ struct StatsView: View {
     }
 
     private var isCurrentPeriod: Bool {
-        calendar.isDate(anchor, equalTo: Date(), toGranularity: span == .month ? .month : .year)
+        calendar.compare(anchor, to: Date(), toGranularity: span == .month ? .month : .year) != .orderedAscending
     }
 
     /// November 2026, when «Итоги» began, or its year.
     private var isFirstPeriod: Bool {
-        calendar.isDate(anchor, equalTo: WatchStats.firstDay, toGranularity: span == .month ? .month : .year)
+        calendar.compare(anchor, to: WatchStats.firstDay, toGranularity: span == .month ? .month : .year) != .orderedDescending
     }
 
     private func shift(_ step: Int) {
-        anchor = calendar.date(byAdding: span == .month ? .month : .year, value: step, to: anchor) ?? anchor
+        let next = calendar.date(byAdding: span == .month ? .month : .year, value: step, to: anchor) ?? anchor
+        period.anchor = min(max(next, WatchStats.firstDay), Date())
     }
 
     // MARK: Summary
@@ -626,7 +637,7 @@ private struct GoalEditor: View {
                 .frame(maxWidth: 1100)
             HStack(spacing: 30) {
                 if current != nil {
-                    Button("Убрать цель", role: .destructive) { save(nil) }
+                    Button { save(nil) } label: { DangerLabel("Убрать цель") }
                 }
                 Button("Отмена") { dismiss() }
                 Button("Сохранить") { save(films) }
