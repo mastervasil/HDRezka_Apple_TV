@@ -2019,6 +2019,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                         start: transaction?.requestStartDate, end: transaction?.responseEndDate,
                         task: metrics?.taskInterval.duration,
                         resource: request.responseEndTime.timeIntervalSince(request.requestStartTime))
+                    #if compiler(>=6.2)
                     if !self.relayActive, error == nil, let status, (200...299).contains(status), let transaction,
                        event.mediaType == .muxed || event.mediaType == .video {
                         if self.transport == .playing, let elapsed = timing.milliseconds {
@@ -2028,6 +2029,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                         self.streamRates.record(bytes: transaction.countOfResponseBodyBytesReceived,
                                                 duration: event.segmentDuration, milliseconds: timing.milliseconds)
                     }
+                    #endif
                     guard PlaybackDiagnostics.enabled else { continue }
                     self.lastSegment = SegmentSample(timing: timing, status: status, code: error,
                                                      completedAt: CACurrentMediaTime())
