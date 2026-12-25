@@ -56,6 +56,61 @@ actor RelayOrigin {
         return list
     }
 
+    private static func isTransientPlaylistError(_ error: Error) -> Bool {
+        if error is CancellationError { return false }
+        if case RelayHTTP.Failure.invalid = error { return false }
+        if case RelayHTTP.Failure.tooLarge = error { return false }
+        if case RelayHTTP.Failure.unavailable(let code) = error {
+            return code >= 500 || code == 429 || code == 408
+        }
+        return true
+    }
+
+    private func loadPlaylist(_ url: URL, variant: Int) async throws -> (list: RelayPlaylist, fromMirror: Bool) {
+        let start = now
+        do {
+            let list = try await playlist(url)
+            guard variant == -1 || list.kind == .media else { throw RelayHTTP.Failure.invalid }
+            return (list, variant >= 0 && mirrorRoot)
+        } catch {
+            try check()
+            guard Self.isTransientPlaylistError(error) else { throw error }
+            emit(.retry)
+            var lastError: Error = error
+            var candidates: [(url: URL, fromMirror: Bool)] = []
+            if variant == -1, let mirror, mirror != url {
+                candidates.append((mirror, true))
+            }
+            candidates.append((url, variant >= 0 && mirrorRoot))
+            for candidate in candidates {
+                try check()
+                if now - start > 10 { break }
+                let fresh = RelayHTTP()
+                var adopted = false
+                defer { if !adopted { fresh.stop() } }
+                do {
+                    let list = try await playlist(candidate.url, network: fresh)
+                    guard variant == -1 || list.kind == .media else { throw RelayHTTP.Failure.invalid }
+                    try check()
+                    let old = client
+                    client = fresh
+                    generation += 1
+                    old.retire()
+                    adopted = true
+                    emit(.switched(generation))
+                    return (list, candidate.fromMirror)
+                } catch {
+                    try check()
+                    lastError = error
+                    if !Self.isTransientPlaylistError(error) && !candidate.fromMirror {
+                        throw error
+                    }
+                }
+            }
+            throw lastError
+        }
+    }
+
     func reply(path: String) async throws -> RelayReply {
         try check()
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
@@ -74,10 +129,15 @@ actor RelayOrigin {
         if file == "index.m3u8" {
             if lists[variant] == nil {
                 do {
-                    let list = try await playlist(url)
-                    guard variant == -1 || list.kind == .media else { throw RelayHTTP.Failure.invalid }
-                    lists[variant] = list
-                    if list.kind == .media { emit(.active) }
+                    let loaded = try await loadPlaylist(url, variant: variant)
+                    if lists[variant] == nil {
+                        lists[variant] = loaded.list
+                        if loaded.fromMirror {
+                            if variant == -1 { mirrorRoot = true }
+                            onMirror.insert(variant)
+                        }
+                        if loaded.list.kind == .media { emit(.active) }
+                    }
                 } catch {
                     try check()
                     emit(.bypass)
@@ -164,6 +224,7 @@ actor RelayOrigin {
     private var routeEpoch = 0
     private var selected: [Int: RelayPlaylist] = [:]
     private var onMirror = Set<Int>()
+    private var mirrorRoot = false
     private var now: Double { ProcessInfo.processInfo.systemUptime }
 
     func update(risk: Bool, low: Bool, reset: Bool) {
@@ -246,9 +307,18 @@ actor RelayOrigin {
             defer { group.cancelAll() }
             if let first = try await group.next(), let result = first { return result }
             try check()
-            emit(.failed(NSURLErrorTimedOut))
-            return .direct(fallback)
+            return failAndReset(NSURLErrorTimedOut, fallback: fallback)
         }
+    }
+
+    private func failAndReset(_ code: Int, fallback: URL) -> RelayReply {
+        let old = client
+        client = RelayHTTP()
+        generation += 1
+        old.retire()
+        nextProbe = 0
+        emit(.failed(code))
+        return .direct(fallback)
     }
 
     // Only after a fast, successful reconnection. Reuse the same in-flight
@@ -370,7 +440,8 @@ actor RelayOrigin {
         pending[variant] = (index, start)
         let idle = lastCompleted.map { start - $0 > 25 } ?? false
         let alternate = onMirror.contains(variant)
-        let test = !probing && start >= nextProbe && (risk || idle || low)
+        let urgent = risk || low
+        let test = !probing && start >= nextProbe && (urgent || idle)
         let stage = risk ? probeStage : 0
         var lastError = 0
         // On a real failure use a new session even if the normal probe is cooling down.
@@ -382,7 +453,7 @@ actor RelayOrigin {
                 if attempt == 0 && !repeated {
                     if test {
                         winner = try await race(base, current: current, variant: variant, index: index,
-                                                delay: risk ? 0.15 : 1.5, stage: stage, epoch: epoch)
+                                                delay: urgent ? 0.15 : 1.5, stage: stage, epoch: epoch)
                     } else {
                         winner = try await read(client, current, index, mirror: alternate, fresh: false)
                     }
@@ -444,8 +515,7 @@ actor RelayOrigin {
             }
         }
         try check()
-        emit(.failed(lastError))
-        return .direct(current.resources[index])
+        return failAndReset(lastError, fallback: current.resources[index])
     }
 
     static func validMedia(_ data: Data, fragmented: Bool) -> Bool {

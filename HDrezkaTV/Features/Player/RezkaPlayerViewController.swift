@@ -407,7 +407,9 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             report(.relayBypass)
         case .retry: report(.relayRetry)
         case .incompatible: report(.relayIncompatible)
-        case .failed(let error): report(.relayFailed, error: error)
+        case .failed(let error):
+            health.noteError(error, at: CACurrentMediaTime())
+            report(.relayFailed, error: error)
         case .oversize: report(.relayOversize)
         case .probe(let stage): report(.relayProbe, target: Double(stage))
         case .switched(let generation): report(.relaySession, target: Double(generation))
@@ -1804,6 +1806,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         reserveReason = reason
         forecast.reset()
         guard let reserve else { return }
+        if reason == .failed { forecast.noteFailure(at: CACurrentMediaTime()) }
         report(.reserveCancelled)
         reserve.detach()
         self.reserve = nil

@@ -200,6 +200,44 @@ for action in ["pause", "user", "forward", "long", "late", "small", "expired", "
     if action == "user" { r.userNavigated(at: 20.6) }
     precondition(r.correction(at: action == "expired" ? 24 : 20.9, position: 115, ahead: 12) == nil)
 }
+// A failed reserve allows an earlier retry (12 s) while keeping the 35 s normal cooldown and 3/120 s limit.
+do {
+    var fh = StreamHealth()
+    fh.noteSegment(status: 200, error: nil, at: 0)
+    fh.noteError(-1001, at: 5)
+    var retryForecast = BufferForecast()
+    let edge = 200.0
+    var firstPlan: BufferForecast.Plan?
+    for t in 0...40 {
+        let now = Double(t)
+        let ahead = 75 - now
+        if let p = retryForecast.evaluate(now: now, position: edge - ahead, ahead: ahead,
+                                          speed: 1, duration: 3600, health: fh, full: true) {
+            firstPlan = p
+            break
+        }
+    }
+    precondition(firstPlan != nil && retryForecast.reason == .timeout)
+    retryForecast.reset()
+    retryForecast.noteFailure(at: 42)
+    precondition(retryForecast.evaluate(now: 42, position: edge - 33, ahead: 33, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    precondition(retryForecast.evaluate(now: 46, position: edge - 29, ahead: 29, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    let secondPlan = retryForecast.evaluate(now: 48, position: edge - 27, ahead: 27, speed: 1, duration: 3600, health: fh, full: true)
+    precondition(secondPlan != nil && retryForecast.reason == .timeout)
+    retryForecast.reset()
+    precondition(retryForecast.evaluate(now: 50, position: edge - 25, ahead: 25, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    precondition(retryForecast.evaluate(now: 60, position: edge - 15, ahead: 15, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    precondition(retryForecast.reason == .cooldown)
+    retryForecast.noteFailure(at: 52)
+    let thirdPlan = retryForecast.evaluate(now: 61, position: edge - 14, ahead: 14, speed: 1, duration: 3600, health: fh, full: true)
+    precondition(thirdPlan != nil)
+    retryForecast.reset()
+    retryForecast.noteFailure(at: 62)
+    let edge2 = 300.0
+    precondition(retryForecast.evaluate(now: 63, position: edge2 - 25, ahead: 25, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    precondition(retryForecast.evaluate(now: 75, position: edge2 - 13, ahead: 13, speed: 1, duration: 3600, health: fh, full: true) == nil)
+    precondition(retryForecast.reason == .limit)
+}
 print("Timeout, stale segments, full flag, rollback and user navigation OK")
 
 // Simulate a failed HLS session with apparently buffered data during a long pause.

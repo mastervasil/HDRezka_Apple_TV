@@ -63,6 +63,7 @@ struct RelayIntegration {
         var repairs = 0
         var incompatible = 0
         var probes = 0
+        var bypasses = 0
         var sessionSegments = 0
         func register(_ path: String, _ backup: String?) -> URL {
             relay.register(source: URL(string: base + path)!, mirror: backup.map { URL(string: base + $0)! }) { [weak relay] local, event in
@@ -75,6 +76,7 @@ struct RelayIntegration {
                     if elapsed > 1 { print("Slow fetch", elapsed) }
                     if recovered { repairs += 1; print("Repaired, alternate =", alternate) }
                 case .probe: probes += 1
+                case .bypass: bypasses += 1
                 case .incompatible: incompatible += 1
                 default: print(event)
                 }
@@ -114,7 +116,35 @@ struct RelayIntegration {
         let unsupported = register("/ts/a/protected.m3u8", nil)
         let original = try await request(unsupported)
         precondition(String(decoding: original, as: UTF8.self).contains("EXT-X-KEY"))
+        precondition(bypasses == 1)
         relay.keep([])
+        // Transient 503 on index.m3u8 recovers via fresh session or mirror without bypassing relay.
+        let beforeBypass = bypasses
+        let plRetry = register("/ts/plretry/index.m3u8", nil)
+        let retriedBody = try await request(plRetry)
+        precondition(String(decoding: retriedBody, as: UTF8.self).contains("s0.ts"))
+        _ = try await request(URL(string: "s0.ts", relativeTo: plRetry)!)
+        precondition(bypasses == beforeBypass)
+        relay.keep([])
+        let plFail = register("/ts/plfail/index.m3u8", "/ts/backup/index.m3u8")
+        let mirrorBody = try await request(plFail)
+        precondition(String(decoding: mirrorBody, as: UTF8.self).contains("s0.ts"))
+        _ = try await request(URL(string: "s0.ts", relativeTo: plFail)!)
+        precondition(bypasses == beforeBypass)
+        relay.keep([])
+        // After a failed segment, low-buffer requests race a fresh session at 0.15 s instead of 1.5 s.
+        let lowProbe = register("/ts/lowprobe/index.m3u8", nil)
+        _ = try await request(lowProbe)
+        _ = try await request(URL(string: "s4.ts", relativeTo: lowProbe)!, 503)
+        relay.update(lowProbe, risk: false, low: true)
+        try await Task.sleep(for: .milliseconds(50))
+        let probesBeforeLow = probes
+        let lowStart = ProcessInfo.processInfo.systemUptime
+        _ = try await request(URL(string: "s1.ts", relativeTo: lowProbe)!)
+        let lowElapsed = ProcessInfo.processInfo.systemUptime - lowStart
+        precondition(lowElapsed < 1.0 && probes - probesBeforeLow == 1)
+        relay.keep([])
+        print("Playlist retry, mirror playlist fallback and low-buffer fast probe OK")
         for host in ["wrong","shifted"] {
             let root = register("/ts/primary/index.m3u8", "/ts/\(host)/index.m3u8")
             _ = try await request(root)
@@ -140,13 +170,14 @@ struct RelayIntegration {
         _ = try await request(URL(string: "s0.ts", relativeTo: renewed)!)
         _ = try await request(URL(string: "s3.ts", relativeTo: renewed)!)
         relay.keep([])
+        let probesBeforeLimited = probes
         let limited = register("/ts/limited/index.m3u8", nil)
         _ = try await request(limited)
         relay.update(limited, risk: true, low: false)
         try await Task.sleep(for: .milliseconds(50))
         _ = try await request(URL(string: "s1.ts", relativeTo: limited)!)
         _ = try await request(URL(string: "s2.ts", relativeTo: limited)!)
-        precondition(probes == 1)
+        precondition(probes - probesBeforeLimited == 1)
         relay.keep([])
         for (fmt, host) in [("ts","session"), ("ts","primary"), ("fmp4","primary"), ("ts","during")] {
             let previousRepairs = repairs

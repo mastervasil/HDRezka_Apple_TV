@@ -42,6 +42,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return self.send_error(503)
                 if name.startswith('s4.'):
                     return self.send_error(503)
+            if host == 'plretry' and name == 'index.m3u8' and attempt == 1:
+                return self.send_error(503)
+            if host == 'plfail' and name == 'index.m3u8':
+                return self.send_error(503)
+            if host == 'lowprobe' and name == 's4.ts':
+                return self.send_error(503)
             if host == 'duplicate' and name == 's0.ts':
                 time.sleep(0.5)
             if host == 'during' and name == 's5.ts':
@@ -57,7 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         try:
-            if (host == 'session' and name == 's5.ts' and attempt == 1) or (host == 'limited' and name == 's1.ts'):
+            if (host == 'session' and name == 's5.ts' and attempt == 1) or (host == 'limited' and name == 's1.ts') or (host == 'lowprobe' and name == 's1.ts' and attempt == 1):
                 # HTTP 200 with ongoing traffic: a normal read timeout never fires.
                 for pos in range(0, len(body), 32768):
                     self.wfile.write(body[pos:pos+32768])
@@ -102,4 +108,7 @@ with tempfile.TemporaryDirectory() as d:
     assert counts['ts/limited/s1.ts'] == 2 and counts['ts/limited/s2.ts'] == 1
     assert counts['ts/refreshed/index.m3u8'] == 2
     assert counts['ts/duplicate/s0.ts'] == 1
-    print('Independent session, shared slowdown, updated playlist and coalescing OK')
+    assert counts['ts/plretry/index.m3u8'] == 2
+    assert counts['ts/plfail/index.m3u8'] == 1
+    assert counts['ts/lowprobe/s1.ts'] == 2 and len(connections['ts/lowprobe/s1.ts']) == 2
+    print('Independent session, shared slowdown, updated playlist, playlist retry/mirror, low-buffer fast probe and coalescing OK')

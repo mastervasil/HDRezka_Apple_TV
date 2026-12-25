@@ -110,6 +110,7 @@ struct BufferForecast {
               duration > position + ahead + 3 * speed else { return nil }
         attempts.removeAll { now - $0 >= 120 }
         guard attempts.count < 3, now - (attempts.last ?? -.infinity) >= 15 else { return nil }
+        failedAt = nil
         attempts.append(now)
         reset()
         reason = .draining
@@ -118,8 +119,16 @@ struct BufferForecast {
 
     private var anchor: (edge: Double, position: Double, at: Double)?
     private var attempts: [Double] = []
+    private var failedAt: Double?
     private(set) var reason: ReserveReason = .tracking
     mutating func reset() { anchor = nil }
+
+    /// A reserve that failed to prepare should not block a retry for the full 35 s
+    /// cooldown while buffer still remains; the 3-per-120 s cap still bounds retries.
+    mutating func noteFailure(at now: Double) {
+        guard now.isFinite, let last = attempts.last, now >= last else { return }
+        failedAt = now
+    }
 
     mutating func evaluate(now: Double, position: Double, ahead: Double, speed: Double,
                            duration: Double, health: StreamHealth = StreamHealth(),
@@ -160,8 +169,10 @@ struct BufferForecast {
         }
         attempts.removeAll { now - $0 >= 120 }
         guard attempts.count < 3 else { reason = .limit; return nil }
-        guard now - (attempts.last ?? -.infinity) >= 35 else { reason = .cooldown; return nil }
+        let cooldown: Double = (failedAt.map { $0 >= (attempts.last ?? .infinity) } ?? false) ? 12 : 35
+        guard now - (attempts.last ?? -.infinity) >= cooldown else { reason = .cooldown; return nil }
         reason = timeout ? .timeout : (stale ? .staleSegment : .stalledEdge)
+        failedAt = nil
         attempts.append(now)
         reset()
         return Plan(edge: edge, target: edge - 4 * speed, rate: speed)
@@ -238,7 +249,8 @@ final class StreamReserve {
         self.source = source
         self.started = started
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = (moving ? 45 : 16) * plan.rate
+        // Avoid downloading 16–45 s of media at 0:00 before seeking to plan.target.
+        item.preferredForwardBufferDuration = plan.target > 2 ? 1 : (moving ? 45 : 16) * plan.rate
         self.item = item
         player = AVPlayer()
         player.isMuted = true
@@ -271,6 +283,7 @@ final class StreamReserve {
     private func prepare() {
         guard !cancelled, !seeking, item.status == .readyToPlay else { return }
         seeking = true
+        item.preferredForwardBufferDuration = (moving ? 45 : 16) * plan.rate
         let time = CMTime(seconds: plan.target, preferredTimescale: 600)
         player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] ok in
             DispatchQueue.main.async {
