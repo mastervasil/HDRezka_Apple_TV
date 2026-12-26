@@ -1,16 +1,6 @@
 {
   "sourceLanguage": "ru",
   "strings": {
-    "До %@": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ends at %@"
-          }
-        }
-      }
-    },
     "Медленная загрузка": {
       "localizations": {
         "en": {

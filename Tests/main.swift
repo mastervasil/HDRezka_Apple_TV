@@ -292,31 +292,6 @@ precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: 78) == "Бу�
 precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: 78) == "Сезон 1 · Серия 5 · Буфер 78 с")
 precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: nil) == "Сезон 1 · Серия 5")
 precondition(PlaybackInfo.line(season: "2", episode: "10", seconds: 0) == "Сезон 2 · Серия 10 · Буфер 0 с")
-precondition(PlaybackInfo.line(season: "1", episode: "5", end: "23:40", seconds: 78) == "Сезон 1 · Серия 5 · До 23:40 · Буфер 78 с")
-precondition(PlaybackInfo.line(season: nil, episode: nil, end: "23:40", seconds: nil) == "До 23:40")
-do {
-    let start = Date(timeIntervalSinceReferenceDate: 0)
-    var end = EndTime()
-    precondition(end.label == nil)
-    end.update(now: start, position: 0, duration: 0, speed: 1)
-    precondition(end.date == nil)
-    end.update(now: start, position: 600, duration: 3600, speed: 1)
-    precondition(end.date == start + 3000 && end.label != nil)
-    // Playing on, the end wavers but does not move.
-    end.update(now: start + 10, position: 609.6, duration: 3600, speed: 1)
-    precondition(end.date == start + 3000)
-    // Paused for a minute, it does.
-    end.update(now: start + 70, position: 610, duration: 3600, speed: 1)
-    precondition(end.date == start + 3060)
-    end.update(now: start + 70, position: 610, duration: 3600, speed: 2)
-    precondition(end.date == start + 1565)
-    // An item still opening has no length: the end stays.
-    end.update(now: start + 80, position: 0, duration: .nan, speed: 2)
-    precondition(end.date == start + 1565)
-    end.reset()
-    precondition(end.label == nil)
-    print("End time, pause, speed and opening item OK")
-}
 print("Movie and series subtitles, advancing playback, pause refill, discontinuity and seek OK")
 
 // A paused replacement can jump to zero at Play. Only correct the first unintended jump.

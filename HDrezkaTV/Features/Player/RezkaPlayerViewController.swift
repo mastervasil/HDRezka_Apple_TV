@@ -141,8 +141,6 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     private var transportObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
     private var displayedBufferSeconds: Int?
-    private var endTime = EndTime()
-    private var displayedEnd: String?
     private var loadTask: Task<Void, Never>?
     private var subtitleTask: Task<Void, Never>?
     private var secondSubtitleTask: Task<Void, Never>?
@@ -236,8 +234,6 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         cancelStartup()
         trimRelay()
         loadStart = startAt
-        endTime.reset()
-        displayedEnd = nil
         errorTask?.cancel()
         loadTask?.cancel()
         translatorTask?.cancel()
@@ -663,15 +659,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                                         observed: relayActive ? (relaySpeed ?? 0) : (log?.observedBitrate ?? 0),
                                         bytes: log?.numberOfBytesTransferred ?? 0,
                                         mediaDuration: log?.segmentsDownloadedDuration ?? 0)
-        // While it opens or recovers the end stays as it was: the video is of the same length.
-        if isPreviewClip {
-            endTime.reset()
-        } else if valid, playsRequested {
-            endTime.update(now: Date(), position: position, duration: currentDuration, speed: Double(speed))
-        }
-        let end = endTime.label
-        guard seconds != displayedBufferSeconds || rates != displayedRates || end != displayedEnd else { return }
-        displayedEnd = end
+        guard seconds != displayedBufferSeconds || rates != displayedRates else { return }
         displayedBufferSeconds = seconds
         displayedRates = rates
         var items = item.externalMetadata.filter { $0.identifier != .iTunesMetadataTrackSubTitle }
@@ -2249,7 +2237,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
 
     private var playbackSubtitle: AVMetadataItem? {
         guard let line = PlaybackInfo.line(season: request.seasonId, episode: request.episodeId,
-                                           end: displayedEnd, seconds: displayedBufferSeconds, rates: displayedRates) else { return nil }
+                                           seconds: displayedBufferSeconds, rates: displayedRates) else { return nil }
         return metadataItem(.iTunesMetadataTrackSubTitle, line as NSString)
     }
 
