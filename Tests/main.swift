@@ -316,15 +316,17 @@ precondition(resumeGuard.correction(position: 5680, playing: false) == nil)
 precondition(resumeGuard.target == nil)
 print("Paused replacement, zero jump, intentional seek and normal resume OK")
 
-func progressAt(_ position: Double, episode: Bool = false) -> WatchProgressStore.Entry {
+func progressAt(_ position: Double, episode: Bool = false, finalEpisode: Bool? = nil) -> WatchProgressStore.Entry {
     .init(postId: "42", translatorId: "1", seasonId: episode ? "1" : nil, episodeId: episode ? "5" : nil,
-          position: position, duration: 6000, updatedAt: Date())
+          position: position, duration: 6000, updatedAt: Date(), isFinalEpisode: finalEpisode)
 }
 precondition(!progressAt(5519).hideFromContinue && progressAt(5519).canResume)
-precondition(progressAt(5520).hideFromContinue && !progressAt(5520).canResume)
+precondition(progressAt(5520).hideFromContinue && progressAt(5520).isFinishedMovie && !progressAt(5520).canResume)
 precondition(!progressAt(5700.25).canResume && progressAt(5700.25).isFinished)
 precondition(progressAt(6000).hideFromContinue && !progressAt(6000).canResume)
 precondition(!progressAt(6000, episode: true).hideFromContinue && progressAt(6000, episode: true).isFinished)
+precondition(progressAt(6000, episode: true, finalEpisode: true).hideFromContinue && !progressAt(6000, episode: true, finalEpisode: true).isFinishedMovie)
+precondition(!progressAt(5519, episode: true, finalEpisode: true).hideFromContinue)
 precondition(!progressAt(5999, episode: true).canResume && !progressAt(5999, episode: true).hideFromContinue)
 precondition(!progressAt(0).canResume && !progressAt(0).hideFromContinue)
 let episode5 = Episode(id: "5", seasonId: "1", title: "5")
@@ -439,7 +441,36 @@ MainActor.assumeIsolated {
     precondition(reopened.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == 3547)
     precondition(store.saveCheckpoint(progressAt(5520), session: second))
     precondition(store.finishPlayback(session: second)?.hideFromContinue == true)
+    precondition(store.shouldHideFromContinue(postId: "42"))
     precondition(store.resumePosition(postId: "42", seasonId: nil, episodeId: nil) == nil)
+    store.remove(postId: "42")
+
+    // Finished series hides on its final episode, backfills legacy entries, and reappears when a new episode drops.
+    precondition(store.saveCheckpoint(progressAt(5600, episode: true), session: second))
+    _ = store.finishPlayback(session: second)
+    precondition(!store.shouldHideFromContinue(postId: "42"))
+    precondition(store.needsSeriesCompletionCheck(postId: "42") != nil)
+    precondition(store.reconcileSeriesCompletion(postId: "42", episodes: [episode5]))
+    precondition(store.shouldHideFromContinue(postId: "42"))
+    precondition(!store.reconcileSeriesCompletion(postId: "42", episodes: [episode5]))
+    precondition(store.needsSeriesCompletionCheck(postId: "42") != nil)
+    precondition(store.reconcileSeriesCompletion(postId: "42", episodes: [episode5, episode6]))
+    precondition(!store.shouldHideFromContinue(postId: "42"))
+    precondition(store.needsSeriesCompletionCheck(postId: "42") == nil)
+    // A new season also resurfaces a finished series.
+    precondition(store.reconcileSeriesCompletion(postId: "42", episodes: [episode5]))
+    precondition(store.shouldHideFromContinue(postId: "42"))
+    precondition(store.reconcileSeriesCompletion(postId: "42", episodes: [episode5, newSeason]))
+    precondition(!store.shouldHideFromContinue(postId: "42"))
+
+    let sched = [
+        ScheduleEpisode(id: "e1", label: "1 серия", seasonNumber: "1", episodeNumber: "1", title: "A", originalTitle: nil, date: "", isReleased: true, isWatched: true),
+        ScheduleEpisode(id: "e2", label: "2 серия", seasonNumber: "1", episodeNumber: "2", title: "B", originalTitle: nil, date: "", isReleased: true, isWatched: false),
+        ScheduleEpisode(id: "e3", label: "3 серия", seasonNumber: "1", episodeNumber: "3", title: "C", originalTitle: nil, date: "", isReleased: false, isWatched: false),
+    ]
+    precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1"], markWatched: true, onlyReleased: true).map(\.id) == ["e2"])
+    precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1"], markWatched: true, onlyReleased: false).map(\.id) == ["e2", "e3"])
+    precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1", "e2"], markWatched: false, onlyReleased: true).map(\.id) == ["e1", "e2"])
     print("Back, stale Watch button, late dismissal, explicit restart and 92% OK")
     print("Menu progress published on exit only, persistent recovery and replay OK")
 }

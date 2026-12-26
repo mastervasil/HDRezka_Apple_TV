@@ -2231,7 +2231,8 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             episodeId: request.episodeId,
             position: position,
             duration: duration,
-            updatedAt: Date()
+            updatedAt: Date(),
+            isFinalEpisode: isFinalEpisode
         )
         guard progress.saveCheckpoint(entry, allowRestart: userRestart, session: playbackSession) else {
             if force { report(.progressProtected) }
@@ -2259,6 +2260,11 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     }
 
     // MARK: Episodes
+
+    private var isFinalEpisode: Bool? {
+        guard request.seasonId != nil, request.episodeId != nil, !request.seasons.isEmpty else { return nil }
+        return nextEpisode() == nil
+    }
 
     private func nextEpisode() -> Episode? {
         guard let seasonId = request.seasonId, let episodeId = request.episodeId else { return nil }

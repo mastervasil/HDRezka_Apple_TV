@@ -1,6 +1,26 @@
 {
   "sourceLanguage": "ru",
   "strings": {
+    "Отметить сезон просмотренным": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark season as watched"
+          }
+        }
+      }
+    },
+    "Снять отметку с сезона": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mark season as unwatched"
+          }
+        }
+      }
+    },
     "Медленная загрузка": {
       "localizations": {
         "en": {

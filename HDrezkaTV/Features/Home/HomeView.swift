@@ -68,6 +68,10 @@ final class HomeModel {
     @ObservationIgnored private var firstError: Error?
     /// The section the current load asked for the newest shelf.
     @ObservationIgnored private var loadingSection = NewestSection.all
+    /// Unfiltered Continue Watching items from the site so hidden series can reappear once a new episode drops.
+    @ObservationIgnored private var rawContinue: [MediaItem]?
+    @ObservationIgnored private var checkedSeriesAt: [String: Date] = [:]
+    @ObservationIgnored private var seriesCheckTask: Task<Void, Never>?
 
     private enum Source {
         /// The site's home page slider of recently added titles and episodes.
@@ -155,10 +159,17 @@ final class HomeModel {
         case let .success(items):
             // Another section was picked meanwhile and is in already: this answer is for the one before.
             if title == Self.newestTitle, loadingSection != newestSection, loaded[title] != nil { return }
-            let resolved = title == Self.continueTitle ? visibleContinue(items) : items
-            loaded[title] = resolved
-            arrangeShelves()
-            publishTopShelf()
+            if title == Self.continueTitle {
+                rawContinue = items
+                loaded[title] = visibleContinue(items)
+                arrangeShelves()
+                publishTopShelf()
+                scheduleSeriesCompletionCheck(for: items)
+            } else {
+                loaded[title] = items
+                arrangeShelves()
+                publishTopShelf()
+            }
         case let .failure(error) where !error.isCancellation && title != Self.continueTitle:
             firstError = firstError ?? error
         default:
@@ -191,18 +202,19 @@ final class HomeModel {
         }
     }
 
-    // Keep the site's history intact. Only hide locally completed movies on this Apple TV.
+    // Keep the site's history intact. Hide locally completed movies and series finished to their last episode.
     private func visibleContinue(_ items: [MediaItem]) -> [MediaItem] {
         items.filter { item in
             guard let id = RezkaParser.idFromPath(item.path) else { return true }
-            return WatchProgressStore.shared.entry(postId: id, seasonId: nil, episodeId: nil)?.hideFromContinue != true
+            return !WatchProgressStore.shared.shouldHideFromContinue(postId: id)
         }
     }
 
     func reconcileContinue() {
-        guard let items = loaded[Self.continueTitle] else { return }
-        let visible = visibleContinue(items)
-        if visible != items {
+        let source = rawContinue ?? loaded[Self.continueTitle]
+        guard let source else { return }
+        let visible = visibleContinue(source)
+        if visible != loaded[Self.continueTitle] {
             setContinue(visible)
         } else {
             publishTopShelf()
@@ -212,13 +224,65 @@ final class HomeModel {
     /// Re-reads only "continue watching", e.g. after the player closed.
     func refreshContinue() async {
         guard !shelves.isEmpty, let items = try? await RezkaClient.shared.continueWatching() else { return }
+        rawContinue = items
         setContinue(visibleContinue(items))
+        scheduleSeriesCompletionCheck(for: items)
+    }
+
+    /// Checks finished series in Continue Watching for new episodes (or backfills legacy finished entries).
+    /// Runs sequentially in the background with a 15-minute cooldown per title so Home stays responsive.
+    private func scheduleSeriesCompletionCheck(for items: [MediaItem]) {
+        let now = Date()
+        let candidates: [(item: MediaItem, postId: String, entry: WatchProgressStore.Entry)] = items.compactMap { item in
+            guard let postId = RezkaParser.idFromPath(item.path),
+                  let entry = WatchProgressStore.shared.needsSeriesCompletionCheck(postId: postId) else { return nil }
+            if entry.isFinalEpisode != nil,
+               let lastCheck = checkedSeriesAt[postId],
+               now.timeIntervalSince(lastCheck) < 15 * 60 {
+                return nil
+            }
+            return (item, postId, entry)
+        }
+        guard !candidates.isEmpty else { return }
+        seriesCheckTask?.cancel()
+        seriesCheckTask = Task { [weak self] in
+            for candidate in candidates {
+                guard !Task.isCancelled, let self else { return }
+                do {
+                    let details = try await RezkaClient.shared.details(path: candidate.item.path)
+                    guard !Task.isCancelled, details.isSeries else { continue }
+                    let seasons: [Season]
+                    if candidate.entry.translatorId == details.activeTranslatorId, !details.seasons.isEmpty {
+                        seasons = details.seasons
+                    } else if details.translators.contains(where: { $0.id == candidate.entry.translatorId }) {
+                        seasons = try await RezkaClient.shared.seasons(
+                            postId: details.postId,
+                            translatorId: candidate.entry.translatorId,
+                            favs: details.favs
+                        )
+                    } else {
+                        seasons = details.seasons
+                    }
+                    guard !Task.isCancelled else { return }
+                    self.checkedSeriesAt[candidate.postId] = Date()
+                    if WatchProgressStore.shared.reconcileSeriesCompletion(
+                        postId: candidate.postId,
+                        episodes: seasons.flatMap(\.episodes)
+                    ) {
+                        self.reconcileContinue()
+                    }
+                } catch {
+                    if error.isCancellation { return }
+                }
+            }
+        }
     }
 
     func removeFromContinue(_ item: MediaItem) async {
         guard let id = item.continueId else { return }
         do {
             try await RezkaClient.shared.removeFromContinue(id: id)
+            rawContinue?.removeAll { $0.id == item.id }
             let remaining = shelves.first(where: \.isContinue)?.items.filter { $0.id != item.id } ?? []
             setContinue(remaining)
             // Without this the details screen would still offer to resume the title.

@@ -28,6 +28,8 @@ final class DetailsModel {
     var actionError: String?
     /// Schedule ids of the episodes marked "просмотрено" in the account.
     private(set) var watchedEpisodes: Set<String> = []
+    /// Season keys currently being bulk-toggled on the site.
+    private(set) var updatingWatchedSeasons: Set<String> = []
     private(set) var comments: [Comment] = []
     private(set) var hasMoreComments = false
     private(set) var isLoadingComments = false
@@ -152,6 +154,9 @@ final class DetailsModel {
 
     private func apply(_ seasons: [Season], postId: String) {
         self.seasons = seasons
+        if WatchProgressStore.shared.reconcileSeriesCompletion(postId: postId, episodes: seasons.flatMap(\.episodes)) {
+            NotificationCenter.default.post(name: .localProgressChanged, object: nil)
+        }
         let lastSeason = WatchProgressStore.shared.last(postId: postId)?.seasonId
         selectedSeasonId = seasons.first { $0.id == lastSeason }?.id ?? seasons.first?.id
     }
@@ -253,6 +258,17 @@ final class DetailsModel {
         }
     }
 
+    /// Schedule rows matching the playable episodes of a season.
+    func scheduleEpisodes(for season: Season) -> [ScheduleEpisode] {
+        season.episodes.compactMap(scheduleEpisode(for:))
+    }
+
+    func seasonWatchedState(for episodes: [ScheduleEpisode], onlyReleased: Bool = false) -> (canMarkAll: Bool, canUnmarkAll: Bool) {
+        let toMark = SeasonWatchedMarks.targets(in: episodes, watchedIds: watchedEpisodes, markWatched: true, onlyReleased: onlyReleased)
+        let toUnmark = SeasonWatchedMarks.targets(in: episodes, watchedIds: watchedEpisodes, markWatched: false, onlyReleased: onlyReleased)
+        return (!toMark.isEmpty, !toUnmark.isEmpty)
+    }
+
     func toggleWatched(_ episode: ScheduleEpisode) async {
         do {
             try await RezkaClient.shared.toggleEpisodeWatched(id: episode.id)
@@ -264,6 +280,28 @@ final class DetailsModel {
         } catch {
             report(error)
         }
+    }
+
+    /// Marks every matching episode of a season watched (or clears the marks) on the site.
+    func setSeasonWatched(_ episodes: [ScheduleEpisode], watched: Bool, seasonKey: String, onlyReleased: Bool = false) async {
+        guard !updatingWatchedSeasons.contains(seasonKey) else { return }
+        let targets = SeasonWatchedMarks.targets(in: episodes, watchedIds: watchedEpisodes, markWatched: watched, onlyReleased: onlyReleased)
+        guard !targets.isEmpty else { return }
+        updatingWatchedSeasons.insert(seasonKey)
+        defer { updatingWatchedSeasons.remove(seasonKey) }
+        do {
+            for episode in targets {
+                try Task.checkCancellation()
+                try await RezkaClient.shared.toggleEpisodeWatched(id: episode.id)
+                if watched {
+                    watchedEpisodes.insert(episode.id)
+                } else {
+                    watchedEpisodes.remove(episode.id)
+                }
+            }
+        } catch where !error.isCancellation {
+            report(error)
+        } catch {}
     }
 
     // MARK: Bookmarks
@@ -357,7 +395,15 @@ final class DetailsModel {
         guard let details else { return nil }
         let all = seasons.flatMap(\.episodes)
         guard let first = all.first else { return nil }
-        return progress.last(postId: details.postId)?.episodeForMenu(in: all) ?? (first, nil)
+        let base = progress.last(postId: details.postId)?.episodeForMenu(in: all) ?? (first, nil)
+        guard base.entry == nil, let startIndex = all.firstIndex(of: base.episode) else { return base }
+        if let nextUnwatched = all[startIndex...].first(where: { episode in
+            guard let scheduled = scheduleEpisode(for: episode) else { return true }
+            return !watchedEpisodes.contains(scheduled.id)
+        }) {
+            return (nextUnwatched, nil)
+        }
+        return base
     }
 
     /// What the title is, for kid mode when the card did not say.

@@ -13,12 +13,16 @@ final class WatchProgressStore {
         var position: Double
         var duration: Double
         var updatedAt: Date
+        /// True when this episode was the last available episode of the series; nil for movies or older records.
+        var isFinalEpisode: Bool? = nil
 
         var fraction: Double { duration > 0 ? min(position / duration, 1) : 0 }
         // Menu decisions only. The live player always uses its own playhead, even in credits.
         var isFinished: Bool { duration > 0 && position >= duration * 0.92 }
         var canResume: Bool { duration > 0 && position > 15 && !isFinished }
-        var hideFromContinue: Bool { seasonId == nil && episodeId == nil && isFinished }
+        var isMovie: Bool { seasonId == nil && episodeId == nil }
+        var isFinishedMovie: Bool { isMovie && isFinished }
+        var hideFromContinue: Bool { isFinished && (isMovie || isFinalEpisode == true) }
 
         func episodeForMenu(in episodes: [Episode]) -> (episode: Episode, entry: Entry?)? {
             guard let index = episodes.firstIndex(where: { $0.seasonId == seasonId && $0.id == episodeId })
@@ -70,6 +74,36 @@ final class WatchProgressStore {
     /// Every film and episode played to the end, as far back as positions are kept.
     func finishedEntries() -> [Entry] {
         entries.values.filter(\.isFinished)
+    }
+
+    /// True when the title's most recently watched item is a finished movie or the final episode of a series.
+    func shouldHideFromContinue(postId: String) -> Bool {
+        last(postId: postId)?.hideFromContinue == true
+    }
+
+    /// Returns the latest finished episode of a series when we should check the site for newer episodes
+    /// (either it is currently hidden as final, or it predates `isFinalEpisode`).
+    func needsSeriesCompletionCheck(postId: String) -> Entry? {
+        guard let latest = last(postId: postId), !latest.isMovie, latest.isFinished,
+              latest.isFinalEpisode != false else { return nil }
+        return latest
+    }
+
+    /// Reconciles `isFinalEpisode` for the latest watched episode against the site's current episode list.
+    /// Returns `true` when `hideFromContinue` changed (a finished series hid, or a new episode made it reappear).
+    @discardableResult
+    func reconcileSeriesCompletion(postId: String, episodes: [Episode]) -> Bool {
+        guard !episodes.isEmpty, var latest = last(postId: postId),
+              let seasonId = latest.seasonId, let episodeId = latest.episodeId,
+              let index = episodes.firstIndex(where: { $0.seasonId == seasonId && $0.id == episodeId })
+        else { return false }
+        let isFinal = (index + 1 == episodes.count)
+        guard latest.isFinalEpisode != isFinal else { return false }
+        let wasHidden = latest.hideFromContinue
+        latest.isFinalEpisode = isFinal
+        entries[Self.key(latest.postId, seasonId, episodeId)] = latest
+        persist()
+        return wasHidden != latest.hideFromContinue
     }
 
     private func playbackEntry(postId: String, seasonId: String?, episodeId: String?) -> Entry? {
@@ -133,5 +167,23 @@ final class WatchProgressStore {
 
     private static func key(_ postId: String, _ seasonId: String?, _ episodeId: String?) -> String {
         "\(postId)|\(seasonId ?? "-")|\(episodeId ?? "-")"
+    }
+}
+
+/// Pure selection of schedule rows to toggle when marking or unmarking a whole season on the site.
+enum SeasonWatchedMarks {
+    static func targets(
+        in episodes: [ScheduleEpisode],
+        watchedIds: Set<String>,
+        markWatched: Bool,
+        onlyReleased: Bool
+    ) -> [ScheduleEpisode] {
+        episodes.filter { episode in
+            if markWatched {
+                return (!onlyReleased || episode.isReleased) && !watchedIds.contains(episode.id)
+            } else {
+                return watchedIds.contains(episode.id)
+            }
+        }
     }
 }

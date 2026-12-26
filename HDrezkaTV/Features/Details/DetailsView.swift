@@ -462,14 +462,25 @@ struct DetailsView: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 20) {
                         ForEach(seasons) { item in
-                            Button {
-                                scheduleSeasonId = item.id
-                            } label: {
-                                HStack(spacing: 10) {
-                                    if item.id == season.id {
-                                        Image(systemName: "checkmark")
+                            let key = "schedule:\(item.id)"
+                            let state = model.seasonWatchedState(for: item.episodes, onlyReleased: true)
+                            seasonWatchedMenu(
+                                canMarkAll: state.canMarkAll,
+                                canUnmarkAll: state.canUnmarkAll,
+                                onMarkAll: { Task { await model.setSeasonWatched(item.episodes, watched: true, seasonKey: key, onlyReleased: true) } },
+                                onUnmarkAll: { Task { await model.setSeasonWatched(item.episodes, watched: false, seasonKey: key, onlyReleased: true) } }
+                            ) {
+                                Button {
+                                    scheduleSeasonId = item.id
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        if model.updatingWatchedSeasons.contains(key) {
+                                            ProgressView()
+                                        } else if item.id == season.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Text(item.title)
                                     }
-                                    Text(item.title)
                                 }
                             }
                         }
@@ -563,14 +574,25 @@ struct DetailsView: View {
                 ScrollView(.horizontal) {
                     HStack(spacing: 20) {
                         ForEach(model.seasons) { season in
-                            Button {
-                                model.selectedSeasonId = season.id
-                            } label: {
-                                HStack(spacing: 10) {
-                                    if season.id == model.selectedSeason?.id {
-                                        Image(systemName: "checkmark")
+                            let scheduled = model.scheduleEpisodes(for: season)
+                            let state = model.seasonWatchedState(for: scheduled)
+                            seasonWatchedMenu(
+                                canMarkAll: state.canMarkAll,
+                                canUnmarkAll: state.canUnmarkAll,
+                                onMarkAll: { Task { await model.setSeasonWatched(scheduled, watched: true, seasonKey: season.id) } },
+                                onUnmarkAll: { Task { await model.setSeasonWatched(scheduled, watched: false, seasonKey: season.id) } }
+                            ) {
+                                Button {
+                                    model.selectedSeasonId = season.id
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        if model.updatingWatchedSeasons.contains(season.id) {
+                                            ProgressView()
+                                        } else if season.id == model.selectedSeason?.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                        Text(season.title)
                                     }
-                                    Text(season.title)
                                 }
                             }
                         }
@@ -581,9 +603,35 @@ struct DetailsView: View {
                 .scrollClipDisabled()
                 .focusSection()
             } else if let season = model.selectedSeason {
-                Text(season.title)
-                    .font(.title3.bold())
+                let scheduled = model.scheduleEpisodes(for: season)
+                let state = model.seasonWatchedState(for: scheduled)
+                if state.canMarkAll || state.canUnmarkAll {
+                    HStack {
+                        seasonWatchedMenu(
+                            canMarkAll: state.canMarkAll,
+                            canUnmarkAll: state.canUnmarkAll,
+                            onMarkAll: { Task { await model.setSeasonWatched(scheduled, watched: true, seasonKey: season.id) } },
+                            onUnmarkAll: { Task { await model.setSeasonWatched(scheduled, watched: false, seasonKey: season.id) } }
+                        ) {
+                            Button {} label: {
+                                HStack(spacing: 10) {
+                                    if model.updatingWatchedSeasons.contains(season.id) {
+                                        ProgressView()
+                                    }
+                                    Text(season.title)
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
                     .padding(.horizontal, 80)
+                    .padding(.vertical, 8)
+                    .focusSection()
+                } else {
+                    Text(season.title)
+                        .font(.title3.bold())
+                        .padding(.horizontal, 80)
+                }
             }
 
             if model.isLoadingEpisodes {
@@ -597,6 +645,8 @@ struct DetailsView: View {
                 .padding(.horizontal, 80)
                 .focusSection()
             } else if let season = model.selectedSeason {
+                let seasonScheduled = model.scheduleEpisodes(for: season)
+                let seasonState = model.seasonWatchedState(for: seasonScheduled)
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 36) {
                         ForEach(season.episodes) { episode in
@@ -605,7 +655,9 @@ struct DetailsView: View {
                                 episode: episode,
                                 entry: progress.entry(postId: details.postId, seasonId: episode.seasonId, episodeId: episode.id),
                                 isWatched: scheduled.map { model.watchedEpisodes.contains($0.id) } ?? false,
-                                onToggleWatched: scheduled.map { scheduled in { Task { await model.toggleWatched(scheduled) } } }
+                                onToggleWatched: scheduled.map { scheduled in { Task { await model.toggleWatched(scheduled) } } },
+                                onMarkSeasonWatched: seasonState.canMarkAll ? { Task { await model.setSeasonWatched(seasonScheduled, watched: true, seasonKey: season.id) } } : nil,
+                                onUnmarkSeasonWatched: seasonState.canUnmarkAll ? { Task { await model.setSeasonWatched(seasonScheduled, watched: false, seasonKey: season.id) } } : nil
                             ) {
                                 model.play(episode: episode)
                             }
@@ -617,6 +669,32 @@ struct DetailsView: View {
                 .scrollClipDisabled()
                 .focusSection()
             }
+        }
+    }
+
+    @ViewBuilder
+    private func seasonWatchedMenu<Content: View>(
+        canMarkAll: Bool,
+        canUnmarkAll: Bool,
+        onMarkAll: @escaping () -> Void,
+        onUnmarkAll: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        if canMarkAll || canUnmarkAll {
+            content().contextMenu {
+                if canMarkAll {
+                    Button(action: onMarkAll) {
+                        Label("Отметить сезон просмотренным", systemImage: "eye")
+                    }
+                }
+                if canUnmarkAll {
+                    Button(action: onUnmarkAll) {
+                        Label("Снять отметку с сезона", systemImage: "eye.slash")
+                    }
+                }
+            }
+        } else {
+            content()
         }
     }
 }
@@ -786,14 +864,28 @@ private struct EpisodeCard: View {
     var isWatched = false
     /// Set when the episode is in the site's schedule, so its mark can be changed with a long press.
     var onToggleWatched: (() -> Void)? = nil
+    var onMarkSeasonWatched: (() -> Void)? = nil
+    var onUnmarkSeasonWatched: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
-        if let onToggleWatched {
+        if onToggleWatched != nil || onMarkSeasonWatched != nil || onUnmarkSeasonWatched != nil {
             card.contextMenu {
-                Button(action: onToggleWatched) {
-                    Label(isWatched ? "Снять отметку «просмотрено»" : "Отметить просмотренной",
-                          systemImage: isWatched ? "eye.slash" : "eye")
+                if let onToggleWatched {
+                    Button(action: onToggleWatched) {
+                        Label(isWatched ? "Снять отметку «просмотрено»" : "Отметить просмотренной",
+                              systemImage: isWatched ? "eye.slash" : "eye")
+                    }
+                }
+                if let onMarkSeasonWatched {
+                    Button(action: onMarkSeasonWatched) {
+                        Label("Отметить сезон просмотренным", systemImage: "checkmark.circle")
+                    }
+                }
+                if let onUnmarkSeasonWatched {
+                    Button(action: onUnmarkSeasonWatched) {
+                        Label("Снять отметку с сезона", systemImage: "xmark.circle")
+                    }
                 }
             }
         } else {
