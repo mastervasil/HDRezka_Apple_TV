@@ -43,6 +43,13 @@ enum SubtitlePlacement {
         }
         return -(inset + aboveControlsGap)
     }
+
+    /// Vertical translation relative to the resting `-bottomMargin` constraint (0 at rest, negative when lifted).
+    static func translationY(controlsVisible: Bool, unobscuredBottomInset: Double?, cachedControlsInset: Double?) -> Double {
+        bottomOffset(controlsVisible: controlsVisible,
+                     unobscuredBottomInset: unobscuredBottomInset,
+                     cachedControlsInset: cachedControlsInset) + bottomMargin
+    }
 }
 
 struct PlaybackRates: Equatable {

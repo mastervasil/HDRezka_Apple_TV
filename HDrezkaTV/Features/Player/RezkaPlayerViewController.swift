@@ -159,12 +159,13 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     /// False while the next episode loads: the video on screen is still the last one's then, and its
     /// time must not be saved as the new one's.
     private var playsRequested = false
-    /// Where the subtitles sit: low over the picture, or above the timeline while it is on screen.
-    /// Kept as a single constraint inside `contentOverlayView` so layout animates immediately with the bar.
-    private var subtitleBottomConstraint: NSLayoutConstraint?
+    /// Where the subtitles sit: fixed at `-bottomMargin` in Auto Layout and translated via `transform`
+    /// so AVKit's own layout passes and cue text changes never snap or cancel the slide animation.
     private var transportBarVisible = false
     private var subtitlesLifted = false
     private var cachedControlsInset: Double?
+    private var subtitleTargetY: CGFloat = 0
+    private var subtitleAnimator: UIViewPropertyAnimator?
     private var subtitleLowerTask: Task<Void, Never>?
     private var subtitlePreLiftTask: Task<Void, Never>?
     private var bufferedSeek = BufferedSeekRecovery()
@@ -235,7 +236,11 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             cachedControlsInset = inset
         }
         guard subtitlesLifted else { return }
-        setSubtitlesLifted(true, duration: 0.14)
+        // Run outside AVKit's layout pass (which may disable UIView animations).
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.isTornDown, self.subtitlesLifted else { return }
+            self.setSubtitlesLifted(true, duration: 0.22)
+        }
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -250,12 +255,12 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         guard revealsBar else { return }
         subtitleLowerTask?.cancel()
         subtitleLowerTask = nil
-        setSubtitlesLifted(true, duration: 0.16)
+        setSubtitlesLifted(true)
         subtitlePreLiftTask?.cancel()
         subtitlePreLiftTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
             guard let self, !self.isTornDown, !self.transportBarVisible else { return }
-            self.setSubtitlesLifted(false, duration: 0.2)
+            self.setSubtitlesLifted(false)
         }
     }
 
@@ -468,23 +473,34 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         return inset.isFinite && inset > SubtitlePlacement.minimumControlsInset ? inset : nil
     }
 
-    private func setSubtitlesLifted(_ lifted: Bool, duration: TimeInterval = 0.18) {
+    private func setSubtitlesLifted(_ lifted: Bool, duration: TimeInterval? = nil) {
         subtitlesLifted = lifted
-        guard let overlay = contentOverlayView, let constraint = subtitleBottomConstraint else { return }
-        let target = CGFloat(SubtitlePlacement.bottomOffset(
+        let targetY = CGFloat(SubtitlePlacement.translationY(
             controlsVisible: lifted,
             unobscuredBottomInset: currentControlsBottomInset,
             cachedControlsInset: cachedControlsInset))
-        guard abs(constraint.constant - target) > 0.5 else { return }
-        overlay.layoutIfNeeded()
-        constraint.constant = target
-        UIView.animate(
-            withDuration: duration,
-            delay: 0,
-            options: [.beginFromCurrentState, lifted ? .curveEaseOut : .curveEaseInOut, .allowUserInteraction]
-        ) {
-            overlay.layoutIfNeeded()
+        guard abs(subtitleTargetY - targetY) > 0.5 else { return }
+        subtitleTargetY = targetY
+
+        let currentY = subtitleView.layer.presentation()?.transform.m42 ?? subtitleView.transform.ty
+        if let running = subtitleAnimator, running.isRunning {
+            running.stopAnimation(true)
         }
+        subtitleView.transform = currentY == 0 ? .identity : CGAffineTransform(translationX: 0, y: currentY)
+
+        let animDuration = duration ?? (lifted ? 0.30 : 0.32)
+        let timing = UICubicTimingParameters(
+            controlPoint1: CGPoint(x: 0.22, y: 1.0),
+            controlPoint2: CGPoint(x: 0.36, y: 1.0)
+        )
+        let animator = UIViewPropertyAnimator(duration: animDuration, timingParameters: timing)
+        animator.addAnimations { [weak self] in
+            self?.subtitleView.transform = targetY == 0
+                ? .identity
+                : CGAffineTransform(translationX: 0, y: targetY)
+        }
+        subtitleAnimator = animator
+        animator.startAnimation()
     }
 
     func playerViewController(_ playerViewController: AVPlayerViewController,
@@ -500,7 +516,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         if visible {
             subtitleLowerTask?.cancel()
             subtitleLowerTask = nil
-            setSubtitlesLifted(true, duration: 0.16)
+            setSubtitlesLifted(true)
         } else {
             // AVKit on tvOS can emit a transient barHidden -> barShown pair ~30 ms apart;
             // wait briefly before lowering so subtitles never bounce down and back up.
@@ -508,7 +524,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
             subtitleLowerTask = Task { [weak self] in
                 do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
                 guard let self, !self.isTornDown, !self.transportBarVisible else { return }
-                self.setSubtitlesLifted(false, duration: 0.22)
+                self.setSubtitlesLifted(false)
             }
         }
         coordinator.addCoordinatedAnimations(nil) { [weak self] _ in
@@ -517,7 +533,7 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
                 self.cachedControlsInset = inset
             }
             if self.transportBarVisible {
-                self.setSubtitlesLifted(true, duration: 0.14)
+                self.setSubtitlesLifted(true, duration: 0.22)
             }
         }
     }
@@ -1306,13 +1322,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         spinner.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(spinner)
 
-        let bottom = subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -CGFloat(SubtitlePlacement.bottomMargin))
-        subtitleBottomConstraint = bottom
-
         NSLayoutConstraint.activate([
             subtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             subtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
-            bottom,
+            subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -CGFloat(SubtitlePlacement.bottomMargin)),
             topSubtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             topSubtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
             topSubtitleView.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 60),
@@ -2401,6 +2414,8 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         guard !isTornDown else { return }
         report(.close)
         isTornDown = true
+        subtitleAnimator?.stopAnimation(true)
+        subtitleAnimator = nil
         subtitleLowerTask?.cancel()
         subtitleLowerTask = nil
         subtitlePreLiftTask?.cancel()

@@ -296,6 +296,9 @@ precondition(SubtitlePlacement.bottomOffset(controlsVisible: false, unobscuredBo
 precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: 245, cachedControlsInset: 220) == -275)
 precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: 0, cachedControlsInset: 245) == -275)
 precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: nil, cachedControlsInset: nil) == -290)
+precondition(SubtitlePlacement.translationY(controlsVisible: false, unobscuredBottomInset: 245, cachedControlsInset: 245) == 0)
+precondition(SubtitlePlacement.translationY(controlsVisible: true, unobscuredBottomInset: 245, cachedControlsInset: nil) == -185)
+precondition(SubtitlePlacement.translationY(controlsVisible: true, unobscuredBottomInset: nil, cachedControlsInset: nil) == -200)
 print("Movie and series subtitles, advancing playback, pause refill, discontinuity and seek OK")
 
 // A paused replacement can jump to zero at Play. Only correct the first unintended jump.
