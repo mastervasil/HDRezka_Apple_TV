@@ -28,7 +28,7 @@ enum PlaybackInfo {
 enum SubtitlePlacement {
     static let bottomMargin: Double = 90
     static let aboveControlsGap: Double = 30
-    static let fallbackControlsInset: Double = 260
+    static let fallbackControlsInset: Double = 300
     static let minimumControlsInset: Double = 120
 
     static func bottomOffset(controlsVisible: Bool, unobscuredBottomInset: Double?, cachedControlsInset: Double?) -> Double {
