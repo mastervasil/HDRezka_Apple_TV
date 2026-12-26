@@ -22,6 +22,29 @@ enum PlaybackInfo {
     }
 }
 
+/// Bottom offset of the primary subtitle view inside `contentOverlayView`.
+/// Keeps the constraint local to the overlay so transport-bar animations do not wait on
+/// `AVPlayerViewController.view` to relayout `unobscuredContentGuide`.
+enum SubtitlePlacement {
+    static let bottomMargin: Double = 90
+    static let aboveControlsGap: Double = 30
+    static let fallbackControlsInset: Double = 260
+    static let minimumControlsInset: Double = 120
+
+    static func bottomOffset(controlsVisible: Bool, unobscuredBottomInset: Double?, cachedControlsInset: Double?) -> Double {
+        guard controlsVisible else { return -bottomMargin }
+        let inset: Double
+        if let unobscuredBottomInset, unobscuredBottomInset.isFinite, unobscuredBottomInset > minimumControlsInset {
+            inset = unobscuredBottomInset
+        } else if let cachedControlsInset, cachedControlsInset.isFinite, cachedControlsInset > minimumControlsInset {
+            inset = cachedControlsInset
+        } else {
+            inset = fallbackControlsInset
+        }
+        return -(inset + aboveControlsGap)
+    }
+}
+
 struct PlaybackRates: Equatable {
     var stream: String?
     var download: String?

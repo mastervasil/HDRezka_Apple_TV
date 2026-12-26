@@ -160,8 +160,10 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     /// time must not be saved as the new one's.
     private var playsRequested = false
     /// Where the subtitles sit: low over the picture, or above the timeline while it is on screen.
-    private var subtitleAtBottom: NSLayoutConstraint?
-    private var subtitleAboveControls: NSLayoutConstraint?
+    /// Kept as a single constraint inside `contentOverlayView` so layout animates immediately with the bar.
+    private var subtitleBottomConstraint: NSLayoutConstraint?
+    private var transportBarVisible = false
+    private var cachedControlsInset: Double?
     private var bufferedSeek = BufferedSeekRecovery()
     private var userRestart = false
     private var sourceIndex = 0
@@ -222,6 +224,21 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         if presentingViewController == nil { finish() }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let inset = currentControlsBottomInset {
+            cachedControlsInset = inset
+        }
+        guard transportBarVisible, let constraint = subtitleBottomConstraint else { return }
+        let target = CGFloat(SubtitlePlacement.bottomOffset(
+            controlsVisible: true,
+            unobscuredBottomInset: currentControlsBottomInset,
+            cachedControlsInset: cachedControlsInset))
+        if abs(constraint.constant - target) > 1 {
+            constraint.constant = target
+        }
     }
 
     // MARK: Loading
@@ -423,15 +440,46 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
+    private var currentControlsBottomInset: Double? {
+        guard let overlay = contentOverlayView,
+              let owner = unobscuredContentGuide.owningView else { return nil }
+        let guideFrame = unobscuredContentGuide.layoutFrame
+        guard !guideFrame.isEmpty, overlay.bounds.height > 0 else { return nil }
+        let rect = overlay.convert(guideFrame, from: owner)
+        let inset = Double(overlay.bounds.maxY - rect.maxY)
+        return inset.isFinite && inset > SubtitlePlacement.minimumControlsInset ? inset : nil
+    }
+
     func playerViewController(_ playerViewController: AVPlayerViewController,
                               willTransitionToVisibilityOfTransportBar visible: Bool,
                               with coordinator: AVPlayerViewControllerAnimationCoordinator) {
         if !isTornDown { report(visible ? .barShown : .barHidden) }
+        transportBarVisible = visible
+        if let inset = currentControlsBottomInset {
+            cachedControlsInset = inset
+        }
+        guard let overlay = contentOverlayView, let constraint = subtitleBottomConstraint else { return }
+        overlay.layoutIfNeeded()
         coordinator.addCoordinatedAnimations({ [weak self] in
             guard let self else { return }
-            (visible ? subtitleAtBottom : subtitleAboveControls)?.isActive = false
-            (visible ? subtitleAboveControls : subtitleAtBottom)?.isActive = true
-            contentOverlayView?.layoutIfNeeded()
+            constraint.constant = CGFloat(SubtitlePlacement.bottomOffset(
+                controlsVisible: visible,
+                unobscuredBottomInset: self.currentControlsBottomInset,
+                cachedControlsInset: self.cachedControlsInset))
+            overlay.layoutIfNeeded()
+        }, completion: { [weak self] _ in
+            guard let self else { return }
+            if let inset = self.currentControlsBottomInset {
+                self.cachedControlsInset = inset
+            }
+            let target = CGFloat(SubtitlePlacement.bottomOffset(
+                controlsVisible: self.transportBarVisible,
+                unobscuredBottomInset: self.currentControlsBottomInset,
+                cachedControlsInset: self.cachedControlsInset))
+            if abs(constraint.constant - target) > 1 {
+                constraint.constant = target
+                overlay.layoutIfNeeded()
+            }
         })
     }
 
@@ -1219,14 +1267,13 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         spinner.translatesAutoresizingMaskIntoConstraints = false
         overlay.addSubview(spinner)
 
-        let atBottom = subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -90)
-        subtitleAtBottom = atBottom
-        subtitleAboveControls = subtitleView.bottomAnchor.constraint(equalTo: unobscuredContentGuide.bottomAnchor, constant: -30)
+        let bottom = subtitleView.bottomAnchor.constraint(equalTo: overlay.bottomAnchor, constant: -CGFloat(SubtitlePlacement.bottomMargin))
+        subtitleBottomConstraint = bottom
 
         NSLayoutConstraint.activate([
             subtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             subtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
-            atBottom,
+            bottom,
             topSubtitleView.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
             topSubtitleView.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 160),
             topSubtitleView.topAnchor.constraint(equalTo: overlay.topAnchor, constant: 60),

@@ -292,6 +292,10 @@ precondition(PlaybackInfo.line(season: nil, episode: nil, seconds: 78) == "Бу�
 precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: 78) == "Сезон 1 · Серия 5 · Буфер 78 с")
 precondition(PlaybackInfo.line(season: "1", episode: "5", seconds: nil) == "Сезон 1 · Серия 5")
 precondition(PlaybackInfo.line(season: "2", episode: "10", seconds: 0) == "Сезон 2 · Серия 10 · Буфер 0 с")
+precondition(SubtitlePlacement.bottomOffset(controlsVisible: false, unobscuredBottomInset: 245, cachedControlsInset: 245) == -90)
+precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: 245, cachedControlsInset: 220) == -275)
+precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: 0, cachedControlsInset: 245) == -275)
+precondition(SubtitlePlacement.bottomOffset(controlsVisible: true, unobscuredBottomInset: nil, cachedControlsInset: nil) == -290)
 print("Movie and series subtitles, advancing playback, pause refill, discontinuity and seek OK")
 
 // A paused replacement can jump to zero at Play. Only correct the first unintended jump.
