@@ -474,6 +474,78 @@ MainActor.assumeIsolated {
     precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1"], markWatched: true, onlyReleased: true).map(\.id) == ["e2"])
     precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1"], markWatched: true, onlyReleased: false).map(\.id) == ["e2", "e3"])
     precondition(SeasonWatchedMarks.targets(in: sched, watchedIds: ["e1", "e2"], markWatched: false, onlyReleased: true).map(\.id) == ["e1", "e2"])
+
+    // Site-watched series auto-hide even when local playback on the last episode is unfinished or absent.
+    let ep1 = Episode(id: "1", seasonId: "1", title: "Серия 1")
+    let ep2 = Episode(id: "2", seasonId: "1", title: "Серия 2")
+    let ep3 = Episode(id: "3", seasonId: "1", title: "Серия 3")
+    let seriesSchedule = [ScheduleSeason(title: "1 сезон", episodes: sched)]
+    let watchedSession = UUID()
+    store.beginPlayback(watchedSession)
+    precondition(store.saveCheckpoint(.init(postId: "88460", translatorId: "238", seasonId: "1", episodeId: "1",
+                                            position: 3579.4, duration: 3689.5, updatedAt: Date(), isFinalEpisode: nil), session: watchedSession))
+    _ = store.finishPlayback(session: watchedSession)
+    precondition(store.saveCheckpoint(.init(postId: "88460", translatorId: "238", seasonId: "1", episodeId: "2",
+                                            position: 222.1, duration: 3765.2, updatedAt: Date().addingTimeInterval(60), isFinalEpisode: true), session: watchedSession))
+    _ = store.finishPlayback(session: watchedSession)
+    precondition(!store.shouldHideFromContinue(postId: "88460"))
+    precondition(store.reconcileSeriesCompletion(postId: "88460", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "238"))
+    precondition(store.shouldHideFromContinue(postId: "88460"))
+    precondition(store.isSeriesHidden(postId: "88460"))
+    precondition(WatchProgressStore(defaults: prefs).shouldHideFromContinue(postId: "88460"))
+    // Rewatching an episode mid-way unhides without being re-hidden by passive background checks.
+    precondition(store.saveCheckpoint(.init(postId: "88460", translatorId: "238", seasonId: "1", episodeId: "1",
+                                            position: 1500, duration: 3689.5, updatedAt: Date().addingTimeInterval(120), isFinalEpisode: false), session: watchedSession))
+    _ = store.finishPlayback(session: watchedSession)
+    precondition(!store.shouldHideFromContinue(postId: "88460"))
+    precondition(store.isPausedForRewatch(postId: "88460"))
+    precondition(!store.reconcileSeriesCompletion(postId: "88460", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "238", userAction: false))
+    precondition(!store.shouldHideFromContinue(postId: "88460"))
+    precondition(store.reconcileSeriesCompletion(postId: "88460", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "238", userAction: true))
+    precondition(store.shouldHideFromContinue(postId: "88460"))
+    // New episode 3 drops -> automatically resurfaces.
+    precondition(store.reconcileSeriesCompletion(postId: "88460", episodes: [ep1, ep2, ep3], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "238"))
+    precondition(!store.shouldHideFromContinue(postId: "88460"))
+    // Series never played locally, all episodes marked watched on site -> hides and unmarks cleanly.
+    precondition(!store.shouldHideFromContinue(postId: "99001"))
+    precondition(store.reconcileSeriesCompletion(postId: "99001", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "110"))
+    precondition(store.shouldHideFromContinue(postId: "99001"))
+    precondition(store.preferredTranslatorId(postId: "99001") == "110")
+    precondition(store.reconcileSeriesCompletion(postId: "99001", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1"], translatorId: "110", userAction: true))
+    precondition(!store.shouldHideFromContinue(postId: "99001"))
+    // Mixed local finished + site watched -> hides; explicit unmark clears local finished too.
+    precondition(store.saveCheckpoint(.init(postId: "99002", translatorId: "110", seasonId: "1", episodeId: "1",
+                                            position: 3500, duration: 3600, updatedAt: Date(), isFinalEpisode: false), session: watchedSession))
+    _ = store.finishPlayback(session: watchedSession)
+    precondition(store.reconcileSeriesCompletion(postId: "99002", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e2"], translatorId: "110"))
+    precondition(store.shouldHideFromContinue(postId: "99002"))
+    store.clearFinished(postId: "99002", episodes: [sched[0]])
+    precondition(store.entry(postId: "99002", seasonId: "1", episodeId: "1") == nil)
+    precondition(store.reconcileSeriesCompletion(postId: "99002", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e2"], translatorId: "110", userAction: true))
+    precondition(!store.shouldHideFromContinue(postId: "99002"))
+    // Background candidate selection: skips films, prioritizes hidden series, includes visible series, respects cooldown.
+    precondition(store.reconcileSeriesCompletion(postId: "99001", episodes: [ep1, ep2], schedule: seriesSchedule, watchedIds: ["e1", "e2"], translatorId: "110"))
+    let filmItem = MediaItem(path: "/films/drama/981-example-film.html", title: "Film", subtitle: "", posterURL: nil, kind: .unknown, badge: nil)
+    let visibleSeries = MediaItem(path: "/series/drama/88460-example-series.html", title: "Series", subtitle: "", posterURL: nil, kind: .unknown, badge: nil)
+    let hiddenSeries = MediaItem(path: "/series/drama/99001-hidden-series.html", title: "Hidden", subtitle: "", posterURL: nil, kind: .unknown, badge: nil)
+    let now = Date()
+    let cands = store.seriesCompletionCheckCandidates(
+        from: [filmItem, visibleSeries, hiddenSeries],
+        checkedAt: [:],
+        now: now,
+        idFromPath: TopShelfBridge.idFromPath
+    )
+    precondition(cands.map(\.postId) == ["99001", "88460"])
+    let cooled = store.seriesCompletionCheckCandidates(
+        from: [filmItem, visibleSeries, hiddenSeries],
+        checkedAt: ["99001": now.addingTimeInterval(-60), "88460": now.addingTimeInterval(-20 * 60)],
+        now: now,
+        idFromPath: TopShelfBridge.idFromPath
+    )
+    precondition(cooled.map(\.postId) == ["88460"])
+    store.remove(postId: "99001")
+    precondition(!store.shouldHideFromContinue(postId: "99001"))
+
     print("Back, stale Watch button, late dismissal, explicit restart and 92% OK")
     print("Menu progress published on exit only, persistent recovery and replay OK")
 }

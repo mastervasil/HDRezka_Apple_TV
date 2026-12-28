@@ -154,11 +154,23 @@ final class DetailsModel {
 
     private func apply(_ seasons: [Season], postId: String) {
         self.seasons = seasons
-        if WatchProgressStore.shared.reconcileSeriesCompletion(postId: postId, episodes: seasons.flatMap(\.episodes)) {
-            NotificationCenter.default.post(name: .localProgressChanged, object: nil)
-        }
+        reconcileCompletion(postId: postId, userAction: false)
         let lastSeason = WatchProgressStore.shared.last(postId: postId)?.seasonId
         selectedSeasonId = seasons.first { $0.id == lastSeason }?.id ?? seasons.first?.id
+    }
+
+    private func reconcileCompletion(postId: String, userAction: Bool) {
+        guard let details else { return }
+        if WatchProgressStore.shared.reconcileSeriesCompletion(
+            postId: postId,
+            episodes: seasons.flatMap(\.episodes),
+            schedule: details.schedule,
+            watchedIds: watchedEpisodes,
+            translatorId: translator?.id,
+            userAction: userAction
+        ) {
+            NotificationCenter.default.post(name: .localProgressChanged, object: nil)
+        }
     }
 
     /// One dub at a time, so the menu hint never holds up the player's requests.
@@ -272,10 +284,19 @@ final class DetailsModel {
     func toggleWatched(_ episode: ScheduleEpisode) async {
         do {
             try await RezkaClient.shared.toggleEpisodeWatched(id: episode.id)
+            let nowWatched: Bool
             if watchedEpisodes.contains(episode.id) {
                 watchedEpisodes.remove(episode.id)
+                nowWatched = false
             } else {
                 watchedEpisodes.insert(episode.id)
+                nowWatched = true
+            }
+            if let details {
+                if !nowWatched {
+                    WatchProgressStore.shared.clearFinished(postId: details.postId, episodes: [episode])
+                }
+                reconcileCompletion(postId: details.postId, userAction: true)
             }
         } catch {
             report(error)
@@ -288,11 +309,21 @@ final class DetailsModel {
         let targets = SeasonWatchedMarks.targets(in: episodes, watchedIds: watchedEpisodes, markWatched: watched, onlyReleased: onlyReleased)
         guard !targets.isEmpty else { return }
         updatingWatchedSeasons.insert(seasonKey)
-        defer { updatingWatchedSeasons.remove(seasonKey) }
+        var toggled: [ScheduleEpisode] = []
+        defer {
+            updatingWatchedSeasons.remove(seasonKey)
+            if !toggled.isEmpty, let details {
+                if !watched {
+                    WatchProgressStore.shared.clearFinished(postId: details.postId, episodes: toggled)
+                }
+                reconcileCompletion(postId: details.postId, userAction: true)
+            }
+        }
         do {
             for episode in targets {
                 try Task.checkCancellation()
                 try await RezkaClient.shared.toggleEpisodeWatched(id: episode.id)
+                toggled.append(episode)
                 if watched {
                     watchedEpisodes.insert(episode.id)
                 } else {
@@ -396,14 +427,18 @@ final class DetailsModel {
         let all = seasons.flatMap(\.episodes)
         guard let first = all.first else { return nil }
         let base = progress.last(postId: details.postId)?.episodeForMenu(in: all) ?? (first, nil)
-        guard base.entry == nil, let startIndex = all.firstIndex(of: base.episode) else { return base }
+        let isBaseWatched = scheduleEpisode(for: base.episode).map { watchedEpisodes.contains($0.id) } ?? false
+        if base.entry != nil, !isBaseWatched || progress.isPausedForRewatch(postId: details.postId) {
+            return base
+        }
+        guard let startIndex = all.firstIndex(of: base.episode) else { return base }
         if let nextUnwatched = all[startIndex...].first(where: { episode in
             guard let scheduled = scheduleEpisode(for: episode) else { return true }
             return !watchedEpisodes.contains(scheduled.id)
         }) {
             return (nextUnwatched, nil)
         }
-        return base
+        return isBaseWatched ? (base.episode, nil) : base
     }
 
     /// What the title is, for kid mode when the card did not say.

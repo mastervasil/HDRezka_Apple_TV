@@ -149,6 +149,9 @@ final class HomeModel {
         } else {
             loadedAt = Date()
         }
+        if let rawContinue {
+            scheduleSeriesCompletionCheck(for: rawContinue)
+        }
     }
 
     /// Fetches one shelf and puts it in place, keeping the shelves in their fixed order.
@@ -164,7 +167,6 @@ final class HomeModel {
                 loaded[title] = visibleContinue(items)
                 arrangeShelves()
                 publishTopShelf()
-                scheduleSeriesCompletionCheck(for: items)
             } else {
                 loaded[title] = items
                 arrangeShelves()
@@ -229,50 +231,69 @@ final class HomeModel {
         scheduleSeriesCompletionCheck(for: items)
     }
 
-    /// Checks finished series in Continue Watching for new episodes (or backfills legacy finished entries).
+    /// Checks series in Continue Watching for new episodes or site-watched completion (and backfills legacy entries).
     /// Runs sequentially in the background with a 15-minute cooldown per title so Home stays responsive.
     private func scheduleSeriesCompletionCheck(for items: [MediaItem]) {
-        let now = Date()
-        let candidates: [(item: MediaItem, postId: String, entry: WatchProgressStore.Entry)] = items.compactMap { item in
-            guard let postId = RezkaParser.idFromPath(item.path),
-                  let entry = WatchProgressStore.shared.needsSeriesCompletionCheck(postId: postId) else { return nil }
-            if entry.isFinalEpisode != nil,
-               let lastCheck = checkedSeriesAt[postId],
-               now.timeIntervalSince(lastCheck) < 15 * 60 {
-                return nil
-            }
-            return (item, postId, entry)
-        }
+        let candidates = WatchProgressStore.shared.seriesCompletionCheckCandidates(
+            from: items,
+            checkedAt: checkedSeriesAt,
+            idFromPath: RezkaParser.idFromPath
+        )
         guard !candidates.isEmpty else { return }
         seriesCheckTask?.cancel()
         seriesCheckTask = Task { [weak self] in
-            for candidate in candidates {
+            for (index, candidate) in candidates.enumerated() {
+                if index > 0 {
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
                 guard !Task.isCancelled, let self else { return }
                 do {
                     let details = try await RezkaClient.shared.details(path: candidate.item.path)
-                    guard !Task.isCancelled, details.isSeries else { continue }
+                    guard !Task.isCancelled else { return }
+                    guard details.isSeries else {
+                        self.checkedSeriesAt[candidate.postId] = Date()
+                        continue
+                    }
+                    let preferredTranslatorId = WatchProgressStore.shared.preferredTranslatorId(postId: candidate.postId)
+                    let resolvedTranslatorId: String?
                     let seasons: [Season]
-                    if candidate.entry.translatorId == details.activeTranslatorId, !details.seasons.isEmpty {
-                        seasons = details.seasons
-                    } else if details.translators.contains(where: { $0.id == candidate.entry.translatorId }) {
+                    if let tid = preferredTranslatorId, tid != details.activeTranslatorId,
+                       details.translators.contains(where: { $0.id == tid }) {
+                        resolvedTranslatorId = tid
                         seasons = try await RezkaClient.shared.seasons(
                             postId: details.postId,
-                            translatorId: candidate.entry.translatorId,
+                            translatorId: tid,
+                            favs: details.favs
+                        )
+                    } else if !details.seasons.isEmpty {
+                        resolvedTranslatorId = details.activeTranslatorId
+                        seasons = details.seasons
+                    } else if let tid = details.activeTranslatorId ?? details.translators.first?.id {
+                        resolvedTranslatorId = tid
+                        seasons = try await RezkaClient.shared.seasons(
+                            postId: details.postId,
+                            translatorId: tid,
                             favs: details.favs
                         )
                     } else {
-                        seasons = details.seasons
+                        resolvedTranslatorId = nil
+                        seasons = []
                     }
                     guard !Task.isCancelled else { return }
                     self.checkedSeriesAt[candidate.postId] = Date()
+                    let watchedIds = Set(details.schedule.flatMap(\.episodes).filter(\.isWatched).map(\.id))
                     if WatchProgressStore.shared.reconcileSeriesCompletion(
                         postId: candidate.postId,
-                        episodes: seasons.flatMap(\.episodes)
+                        episodes: seasons.flatMap(\.episodes),
+                        schedule: details.schedule,
+                        watchedIds: watchedIds,
+                        translatorId: resolvedTranslatorId
                     ) {
                         self.reconcileContinue()
                     }
                 } catch {
                     if error.isCancellation { return }
+                    if case RezkaError.loginRequired = error { return }
                 }
             }
         }
