@@ -243,14 +243,21 @@ final class RezkaPlayerViewController: AVPlayerViewController, AVPlayerViewContr
         }
     }
 
+    private static func subtitleRemotePress(for type: UIPress.PressType) -> SubtitlePlacement.RemotePress {
+        switch type {
+        case .select: .select
+        case .playPause: .playPause
+        case .upArrow, .downArrow, .leftArrow, .rightArrow: .arrow
+        default: .other
+        }
+    }
+
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let wasPaused = player?.timeControlStatus == .paused || (player?.rate ?? 0) == 0
         super.pressesBegan(presses, with: event)
         guard !isTornDown, !transportBarVisible, presentedViewController == nil else { return }
         let revealsBar = presses.contains {
-            switch $0.type {
-            case .select, .playPause, .upArrow, .downArrow, .leftArrow, .rightArrow: true
-            default: false
-            }
+            SubtitlePlacement.shouldPreLiftOnPress(Self.subtitleRemotePress(for: $0.type), isPaused: wasPaused)
         }
         guard revealsBar else { return }
         subtitleLowerTask?.cancel()

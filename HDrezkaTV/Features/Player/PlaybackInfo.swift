@@ -50,6 +50,24 @@ enum SubtitlePlacement {
                      unobscuredBottomInset: unobscuredBottomInset,
                      cachedControlsInset: cachedControlsInset) + bottomMargin
     }
+
+    enum RemotePress {
+        case select, playPause, arrow, other
+    }
+
+    /// Whether a remote press while the transport bar is hidden is expected to reveal it.
+    /// On tvOS, pressing Select or Play/Pause while paused with a hidden bar resumes playback
+    /// without showing the transport bar, so pre-lifting would lift subtitles and drop them back.
+    static func shouldPreLiftOnPress(_ press: RemotePress, isPaused: Bool) -> Bool {
+        switch press {
+        case .arrow:
+            return true
+        case .select, .playPause:
+            return !isPaused
+        case .other:
+            return false
+        }
+    }
 }
 
 struct PlaybackRates: Equatable {
